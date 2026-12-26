@@ -268,3 +268,41 @@ def test_rag_metrics_and_failure_safety() -> None:
             assert client.get("/api/v1/health").status_code == 200
         metrics.record_llm_call(model="m", status="success", usage={"total_tokens": 10})
         metrics.record_rag_retrieval(status="ok", duration_seconds=0.1, source_count=1)
+
+
+def test_zero_cost_llm_call_emits_cost_series_and_grafana_files_valid() -> None:
+    import json
+    from pathlib import Path
+
+    import yaml
+
+    model_name = "zero-cost-test-model"
+    metrics.record_llm_call(
+        model=model_name,
+        feature="chat",
+        status="success",
+        duration_seconds=0.5,
+        usage={"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+        input_cost_per_1m_tokens=0.0,
+        output_cost_per_1m_tokens=0.0,
+    )
+    sample = metrics.METRICS_REGISTRY.get_sample_value(
+        "safesite_llm_estimated_cost_usd_total",
+        {"model": model_name, "feature": "chat"},
+    )
+    assert sample == 0.0
+
+    repo_root = Path(__file__).resolve().parents[2]
+    dash = json.loads(
+        (repo_root / "grafana" / "safesite_ai_dashboard.json").read_text(encoding="utf-8")
+    )
+    assert dash["title"] == "SafeSite AI Monitoring"
+    assert len(dash["panels"]) == 12
+    for panel in dash["panels"]:
+        for target in panel["targets"]:
+            assert 'job="safesite-ai-backend"' in target["expr"]
+
+    alerts = yaml.safe_load(
+        (repo_root / "grafana" / "safesite_ai_alerts.yaml").read_text(encoding="utf-8")
+    )
+    assert len(alerts["groups"][0]["rules"]) == 6

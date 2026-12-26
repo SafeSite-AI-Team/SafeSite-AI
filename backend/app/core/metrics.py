@@ -270,10 +270,10 @@ def record_llm_call(
                 (prompt_tokens / 1_000_000.0) * max(0.0, float(input_cost_per_1m_tokens))
                 + (completion_tokens / 1_000_000.0) * max(0.0, float(output_cost_per_1m_tokens))
             )
-            if cost_usd > 0.0:
-                LLM_ESTIMATED_COST_USD_TOTAL.labels(
-                    model=model_label, feature=feature_label
-                ).inc(cost_usd)
+            # Always initialize the series (even at 0.0 on free tier) so Grafana avoids "No data".
+            LLM_ESTIMATED_COST_USD_TOTAL.labels(
+                model=model_label, feature=feature_label
+            ).inc(cost_usd)
     except Exception as exc:
         logger.debug("Failed to record LLM metric: %s", type(exc).__name__)
 

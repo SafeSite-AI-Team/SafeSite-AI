@@ -1,0 +1,180 @@
+# Grafana Unified Alerting Rules — SafeSite AI Backend (Importable YAML)
+# Datasource UID: grafanacloud-livelyplum1157-prom
+# Note: On Render Free (sleeps after 15 min idle), "Missing Metrics" alerts
+# should use a longer window (e.g., 30m) or be paused during expected idle sleep.
+
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: safesite-ai-backend-alerts
+    folder: SafeSite AI
+    interval: 1m
+    rules:
+      - uid: safesite-high-5xx-rate
+        title: High API 5xx Error Rate
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: safesite-ai-backend
+        annotations:
+          summary: "SafeSite AI API 5xx error rate exceeds 5%"
+          description: "More than 5% of API requests returned HTTP 5xx over the last 5 minutes."
+        data:
+          - refId: A
+            datasourceUid: grafanacloud-livelyplum1157-prom
+            relativeTimeRange: { from: 300, to: 0 }
+            model:
+              expr: "(sum(rate(safesite_http_requests_total{job=\"safesite-ai-backend\",status_code=~\"5..\"}[5m])) or vector(0)) / clamp_min(sum(rate(safesite_http_requests_total{job=\"safesite-ai-backend\"}[5m])), 0.0001)"
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [0.05], type: gt }
+
+      - uid: safesite-high-api-latency
+        title: High API Response Latency (P95 > 3s)
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: safesite-ai-backend
+        annotations:
+          summary: "SafeSite AI API P95 latency exceeds 3s"
+          description: "P95 request duration has exceeded 3 seconds for 5 minutes."
+        data:
+          - refId: A
+            datasourceUid: grafanacloud-livelyplum1157-prom
+            relativeTimeRange: { from: 300, to: 0 }
+            model:
+              expr: "histogram_quantile(0.95, sum by (le) (rate(safesite_http_request_duration_seconds_bucket{job=\"safesite-ai-backend\"}[5m])))"
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [3.0], type: gt }
+
+      - uid: safesite-high-memory
+        title: High Backend Memory Usage (> 430 MB on 512 MB Free Tier)
+        condition: C
+        for: 3m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: safesite-ai-backend
+        annotations:
+          summary: "SafeSite AI RSS memory exceeds 430 MB"
+          description: "Process RSS memory is approaching Render Free's 512 MB OOM limit."
+        data:
+          - refId: A
+            datasourceUid: grafanacloud-livelyplum1157-prom
+            relativeTimeRange: { from: 300, to: 0 }
+            model:
+              expr: "process_resident_memory_bytes{job=\"safesite-ai-backend\"} / 1024 / 1024"
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [430], type: gt }
+
+      - uid: safesite-cpu-saturation
+        title: Backend CPU Saturation (> 90% of 0.1 vCPU)
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: safesite-ai-backend
+        annotations:
+          summary: "SafeSite AI CPU exceeds 90% of 0.1 vCPU"
+          description: "Sustained CPU saturation relative to Render Free's 0.1 vCPU allocation."
+        data:
+          - refId: A
+            datasourceUid: grafanacloud-livelyplum1157-prom
+            relativeTimeRange: { from: 300, to: 0 }
+            model:
+              expr: "(rate(process_cpu_seconds_total{job=\"safesite-ai-backend\"}[1m]) / 0.1) * 100"
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [90], type: gt }
+
+      - uid: safesite-groq-errors
+        title: Groq API Errors or Rate Limits
+        condition: C
+        for: 2m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: safesite-ai-backend
+        annotations:
+          summary: "Groq LLM errors or rate limits detected"
+          description: "One or more Groq API calls failed or returned HTTP 429 in the last 5 minutes."
+        data:
+          - refId: A
+            datasourceUid: grafanacloud-livelyplum1157-prom
+            relativeTimeRange: { from: 300, to: 0 }
+            model:
+              expr: "sum(increase(safesite_llm_requests_total{job=\"safesite-ai-backend\",status!=\"success\"}[5m])) or vector(0)"
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [0], type: gt }
+
+      - uid: safesite-missing-metrics
+        title: Missing Metrics / Remote Write Stalled
+        condition: C
+        for: 30m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: safesite-ai-backend
+        annotations:
+          summary: "No Prometheus Remote Write samples received from SafeSite AI"
+          description: "No metrics received for 30+ minutes. Verify Render Free is awake, GRAFANA_REMOTE_WRITE_* env vars are set, and Render runs commit >= 41ea72b."
+        data:
+          - refId: A
+            datasourceUid: grafanacloud-livelyplum1157-prom
+            relativeTimeRange: { from: 900, to: 0 }
+            model:
+              expr: "count(safesite_rag_faiss_vectors{job=\"safesite-ai-backend\"})"
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { params: [1], type: lt }

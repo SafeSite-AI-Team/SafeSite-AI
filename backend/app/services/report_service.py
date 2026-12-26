@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import uuid
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
@@ -351,6 +352,28 @@ def get_report(
     return serialize_report(doc)
 
 
+def _build_report_file_payload(doc: dict[str, Any]) -> dict[str, Any]:
+    """Build the downloadable JSON artifact payload from a MongoDB report record."""
+
+    def _iso(val: Any) -> str:
+        return val.isoformat() if isinstance(val, datetime) else str(val)
+
+    return {
+        "report_id": str(doc["report_id"]),
+        "period": str(doc["period"]),
+        "period_start": _iso(doc["period_start"]),
+        "period_end": _iso(doc["period_end"]),
+        "camera_scope": doc.get("camera_scope"),
+        "statistics": dict(doc.get("statistics") or {}),
+        "narrative": doc.get("narrative"),
+        "narrative_status": str(doc.get("narrative_status", "unavailable")),
+        "narrative_warning": doc.get("narrative_warning"),
+        "model": doc.get("model"),
+        "generated_by": str(doc.get("generated_by", "")),
+        "created_at": _iso(doc["created_at"]),
+    }
+
+
 def get_report_download_file(
     db: Database[Any],
     *,
@@ -365,5 +388,20 @@ def get_report_download_file(
         raise NotFoundError(message="Report artifact file reference is missing.")
     file_path = resolve_safe_report_path(settings.reports_dir, stored_name)
     if not file_path.is_file():
-        raise NotFoundError(message="Report artifact file is missing from server storage.")
+        # Free-tier / ephemeral-disk fallback: regenerate artifact atomically from MongoDB.
+        settings.ensure_storage_dirs()
+        payload = _build_report_file_payload(doc)
+        tmp_path = file_path.with_name(f".{file_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp_path, file_path)
+        except OSError as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise ServiceUnavailableError(
+                message="Report artifact could not be regenerated on server storage."
+            ) from exc
+        logger.info(
+            "Regenerated missing report artifact from MongoDB.",
+            extra={"report_id": report_id},
+        )
     return file_path

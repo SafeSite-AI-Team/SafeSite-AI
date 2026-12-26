@@ -1,0 +1,53 @@
+# =============================================================================
+# SafeSite AI Backend — Render Free Dockerfile (512 MB RAM / 0.1 CPU, $0/mo)
+# =============================================================================
+# Build context: backend/
+# Uses requirements-free.txt ONLY — excludes PyTorch, Ultralytics, OpenCV,
+# Sentence Transformers, and FAISS so startup stays lean inside 512 MB RAM.
+#
+# LICENSING & SCOPE:
+# - Ultralytics (AGPL-3.0) is intentionally NOT installed or enabled here.
+# - Groq Cloud AI, Auth/RBAC, MongoDB Atlas, Cameras/Zones/Rules, Incidents,
+#   Notifications, and Reports (with MongoDB download fallback) remain active.
+# - Render Free disk is EPHEMERAL (wiped after 15-min idle sleep / restart).
+# - NEVER set KMP_DUPLICATE_LIB_OK in this image or in runtime env vars.
+# =============================================================================
+
+FROM python:3.11-slim
+
+ARG INSTALL_ULTRALYTICS=false
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PORT=8000 \
+    HOST=0.0.0.0
+
+WORKDIR /app
+
+COPY requirements-free.txt ./
+RUN pip install -r requirements-free.txt
+
+COPY pyproject.toml ./
+COPY app ./app
+
+RUN groupadd --gid 10001 appuser \
+    && useradd --uid 10001 --gid appuser --shell /usr/sbin/nologin --create-home appuser \
+    && mkdir -p /app/storage/uploads \
+                /app/storage/evidence \
+                /app/storage/reports \
+                /app/storage/documents \
+                /app/storage/faiss \
+                /app/storage/models \
+    && chown -R appuser:appuser /app
+
+USER appuser
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+  CMD python -c "import os, urllib.request; port = os.environ.get('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/v1/health', timeout=4).read()" || exit 1
+
+# Single Uvicorn worker; quote expansions so FORWARDED_ALLOW_IPS="*" never globs.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-8000}\" --workers 1 --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]

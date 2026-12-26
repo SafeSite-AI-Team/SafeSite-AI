@@ -27,6 +27,7 @@ from app.core.metrics import (
     verify_metrics_bearer_token,
 )
 from app.core.rate_limit import SlidingWindowRateLimiter
+from app.core.remote_write import remote_write_pusher
 from app.schemas.health import HealthResponse, RootResponse
 from app.services.db_init import (
     ensure_ai_rag_indexes,
@@ -72,8 +73,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     else:
         logger.warning("MongoDB URI is empty; database endpoints will return 503 until configured.")
 
+    remote_write_pusher.start(settings)
+
     yield
 
+    remote_write_pusher.stop(flush=True)
     worker_manager.shutdown_all()
     db_manager.close()
     logger.info("SafeSite AI backend shutdown complete.")

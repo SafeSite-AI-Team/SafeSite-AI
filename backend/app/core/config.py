@@ -144,6 +144,16 @@ class Settings(BaseSettings):
     llm_input_cost_per_1m_tokens: float = Field(default=0.0, ge=0.0)
     llm_output_cost_per_1m_tokens: float = Field(default=0.0, ge=0.0)
 
+    # --- Grafana Cloud Prometheus Remote Write (optional outbound push) ---
+    grafana_remote_write_enabled: bool = False
+    grafana_remote_write_url: str = ""
+    grafana_remote_write_username: str = ""
+    grafana_remote_write_api_token: SecretStr = SecretStr("")
+    grafana_remote_write_interval_seconds: int = Field(default=60, ge=15, le=600)
+    grafana_remote_write_timeout_seconds: float = Field(default=10.0, ge=1.0, le=30.0)
+    grafana_remote_write_job: str = "safesite-ai-backend"
+    grafana_remote_write_instance: str = "render"
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> list[str]:
@@ -302,7 +312,31 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "CAMERA_ENCRYPTION_KEY must be a valid Fernet key when APP_ENV=production."
                 ) from exc
+        rw_url = self.grafana_remote_write_url.strip()
+        if rw_url and not rw_url.startswith("https://"):
+            raise ValueError(
+                "GRAFANA_REMOTE_WRITE_URL must use HTTPS when APP_ENV=production."
+            )
         return self
+
+    @field_validator("grafana_remote_write_url")
+    @classmethod
+    def validate_remote_write_url_scheme(cls, value: str) -> str:
+        """Restrict Remote Write endpoint URLs to HTTP(S)."""
+        raw = value.strip()
+        if raw and not raw.startswith(("https://", "http://")):
+            raise ValueError("GRAFANA_REMOTE_WRITE_URL must start with 'https://' or 'http://'.")
+        return raw
+
+    @property
+    def grafana_remote_write_configured(self) -> bool:
+        """Return True when Remote Write is explicitly enabled and credentials are set."""
+        return bool(
+            self.grafana_remote_write_enabled
+            and self.grafana_remote_write_url.strip()
+            and self.grafana_remote_write_username.strip()
+            and self.grafana_remote_write_api_token.get_secret_value().strip()
+        )
 
     @property
     def groq_configured(self) -> bool:

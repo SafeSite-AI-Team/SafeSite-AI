@@ -18,6 +18,7 @@ interface DisplayMessage {
   id: number;
   role: 'user' | 'assistant';
   content: string;
+  isGreeting?: boolean;
   model?: string;
   grounded?: boolean;
   retrievalStatus?: string;
@@ -35,6 +36,8 @@ const SUGGESTED_QUESTIONS = [
 ];
 
 let msgCounter = 1;
+const MAX_HISTORY_CONTENT_CHARS = 2000;
+const MIN_QUESTION_CHARS = 2;
 
 export function ChatbotPage() {
   const [aiStatus, setAiStatus] = useState<GroqStatusResponse | null>(null);
@@ -43,6 +46,7 @@ export function ChatbotPage() {
     {
       id: msgCounter++,
       role: 'assistant',
+      isGreeting: true,
       content:
         'Hello! I am the SafeSite AI safety assistant. Ask me construction-safety questions — I retrieve relevant passages from your authorized uploaded safety manuals before answering via Groq.',
     },
@@ -70,12 +74,20 @@ export function ChatbotPage() {
   const ask = async (questionText: string) => {
     const question = questionText.trim();
     if (!question || sending) return;
+    if (question.length < MIN_QUESTION_CHARS) {
+      setError('Please enter a question with at least 2 characters.');
+      return;
+    }
 
     setError(null);
     const history: ChatMessageInput[] = messages
-      .filter((m) => m.id !== 1)
-      .slice(-6)
-      .map((m) => ({ role: m.role, content: m.content }));
+      .filter((m) => !m.isGreeting)
+      .map((m) => ({
+        role: m.role,
+        content: m.content.trim().slice(0, MAX_HISTORY_CONTENT_CHARS),
+      }))
+      .filter((m) => m.content.length > 0)
+      .slice(-6);
 
     const userMsg: DisplayMessage = { id: msgCounter++, role: 'user', content: question };
     setMessages((prev) => [...prev, userMsg]);
@@ -99,6 +111,9 @@ export function ChatbotPage() {
         },
       ]);
     } catch (err) {
+      // Remove the failed turn so it cannot pollute future history payloads.
+      setMessages((prev) => prev.filter((m) => m.id !== userMsg.id));
+      setInput(question);
       setError(extractErrorMessage(err, 'Unable to get a response from the AI safety chatbot.'));
     } finally {
       setSending(false);
@@ -112,8 +127,6 @@ export function ChatbotPage() {
 
   return (
     <div className="stack-md">
-      {error && <Alert tone="error">{error}</Alert>}
-
       <div className="chat-shell">
         <section className="card chat-window">
           <header className="card-header">
@@ -206,6 +219,12 @@ export function ChatbotPage() {
             )}
             <div ref={bottomRef} />
           </div>
+
+          {error && (
+            <div style={{ padding: '0 20px 10px' }}>
+              <Alert tone="error">{error}</Alert>
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="chat-composer">
             <textarea

@@ -496,3 +496,37 @@ def test_daily_and_weekly_reports_statistics_boundaries_and_rbac(ai_env: dict[st
     assert e_body["narrative"] is None
     assert e_body["narrative_status"] == "unavailable"
     assert any("Insufficient data" in n for n in e_body["statistics"]["data_notes"])
+
+
+def test_chat_accepts_long_assistant_history_turn_and_bounds_excessive_input(
+    ai_env: dict[str, Any],
+) -> None:
+    client = ai_env["client"]
+    sup1_h = ai_env["sup1_h"]
+
+    # Replies over 2000 chars (common for 1024-token completions) must not trigger HTTP 422.
+    long_reply = "A" * 2600
+    ok_resp = client.post(
+        "/api/v1/ai/chat",
+        headers=sup1_h,
+        json={
+            "question": "Follow up question on PPE?",
+            "history": [
+                {"role": "user", "content": "What PPE is required?"},
+                {"role": "assistant", "content": long_reply},
+            ],
+        },
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["answer"]
+
+    # Upper bound still rejects excessively large payloads.
+    too_long_resp = client.post(
+        "/api/v1/ai/chat",
+        headers=sup1_h,
+        json={
+            "question": "Follow up?",
+            "history": [{"role": "assistant", "content": "B" * 8001}],
+        },
+    )
+    assert too_long_resp.status_code == 422

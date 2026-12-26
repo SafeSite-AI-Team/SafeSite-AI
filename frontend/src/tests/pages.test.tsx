@@ -164,4 +164,74 @@ describe('key page states and integrations', () => {
       });
     });
   });
+
+  it('truncates long assistant history, guards short input, and rolls back failed turns', async () => {
+    const longAnswer = 'S'.repeat(2600);
+    vi.mocked(aiApi.sendChatQuestion)
+      .mockResolvedValueOnce({
+        answer: longAnswer,
+        model: 'openai/gpt-oss-120b',
+        grounded_in_documents: false,
+        retrieval_status: 'no_indexed_documents',
+        retrieval_warning: null,
+        sources: [],
+        latency_ms: 500,
+        usage: null,
+      })
+      .mockRejectedValueOnce(new Error('Temporary backend failure'))
+      .mockResolvedValueOnce({
+        answer: 'Recovered answer.',
+        model: 'openai/gpt-oss-120b',
+        grounded_in_documents: false,
+        retrieval_status: 'no_indexed_documents',
+        retrieval_warning: null,
+        sources: [],
+        latency_ms: 350,
+        usage: null,
+      });
+
+    const user = userEvent.setup();
+    renderWithProviders(<ChatbotPage />);
+
+    const textarea = await screen.findByPlaceholderText(/Ask about PPE/i);
+    const sendBtn = screen.getByRole('button', { name: /Send/i });
+
+    // Short 1-char question fails cleanly on the client without hitting the API.
+    await user.type(textarea, '?');
+    await user.click(sendBtn);
+    expect(
+      await screen.findByText('Please enter a question with at least 2 characters.'),
+    ).toBeInTheDocument();
+    expect(aiApi.sendChatQuestion).not.toHaveBeenCalled();
+
+    // First valid turn produces a 2600-char reply.
+    await user.clear(textarea);
+    await user.type(textarea, 'What PPE is required?');
+    await user.click(sendBtn);
+    expect(await screen.findByText(longAnswer)).toBeInTheDocument();
+
+    // Second turn fails: error shown, failed bubble removed, input restored, history capped at 2000.
+    await user.type(textarea, 'Follow-up failure test');
+    await user.click(sendBtn);
+    expect(await screen.findByText('Temporary backend failure')).toBeInTheDocument();
+    expect(
+      screen.queryByText('Follow-up failure test', { selector: '.chat-bubble > div' }),
+    ).not.toBeInTheDocument();
+    expect(textarea).toHaveValue('Follow-up failure test');
+
+    const failedCallPayload = vi.mocked(aiApi.sendChatQuestion).mock.calls[1][0];
+    expect(failedCallPayload.history).toEqual([
+      { role: 'user', content: 'What PPE is required?' },
+      { role: 'assistant', content: 'S'.repeat(2000) },
+    ]);
+
+    // Retry succeeds and excludes the previously failed turn from history.
+    await user.click(sendBtn);
+    expect(await screen.findByText('Recovered answer.')).toBeInTheDocument();
+    const retryPayload = vi.mocked(aiApi.sendChatQuestion).mock.calls[2][0];
+    expect(retryPayload.history).toEqual([
+      { role: 'user', content: 'What PPE is required?' },
+      { role: 'assistant', content: 'S'.repeat(2000) },
+    ]);
+  });
 });

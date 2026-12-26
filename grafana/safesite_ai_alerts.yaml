@@ -1,5 +1,5 @@
 # Grafana Unified Alerting Rules — SafeSite AI Backend (Importable YAML)
-# Datasource UID: grafanacloud-livelyplum1157-prom
+# Datasource Name: grafanacloud-livelyplum1157-prom (UID: grafanacloud-prom)
 # Note: On Render Free (sleeps after 15 min idle), "Missing Metrics" alerts
 # should use a longer window (e.g., 30m) or be paused during expected idle sleep.
 
@@ -25,7 +25,7 @@ groups:
           description: "More than 5% of API requests returned HTTP 5xx over the last 5 minutes."
         data:
           - refId: A
-            datasourceUid: grafanacloud-livelyplum1157-prom
+            datasourceUid: grafanacloud-prom
             relativeTimeRange: { from: 300, to: 0 }
             model:
               expr: "(sum(rate(safesite_http_requests_total{job=\"safesite-ai-backend\",status_code=~\"5..\"}[5m])) or vector(0)) / clamp_min(sum(rate(safesite_http_requests_total{job=\"safesite-ai-backend\"}[5m])), 0.0001)"
@@ -53,7 +53,7 @@ groups:
           description: "P95 request duration has exceeded 3 seconds for 5 minutes."
         data:
           - refId: A
-            datasourceUid: grafanacloud-livelyplum1157-prom
+            datasourceUid: grafanacloud-prom
             relativeTimeRange: { from: 300, to: 0 }
             model:
               expr: "histogram_quantile(0.95, sum by (le) (rate(safesite_http_request_duration_seconds_bucket{job=\"safesite-ai-backend\"}[5m])))"
@@ -81,7 +81,7 @@ groups:
           description: "Process RSS memory is approaching Render Free's 512 MB OOM limit."
         data:
           - refId: A
-            datasourceUid: grafanacloud-livelyplum1157-prom
+            datasourceUid: grafanacloud-prom
             relativeTimeRange: { from: 300, to: 0 }
             model:
               expr: "process_resident_memory_bytes{job=\"safesite-ai-backend\"} / 1024 / 1024"
@@ -109,10 +109,10 @@ groups:
           description: "Sustained CPU saturation relative to Render Free's 0.1 vCPU allocation."
         data:
           - refId: A
-            datasourceUid: grafanacloud-livelyplum1157-prom
+            datasourceUid: grafanacloud-prom
             relativeTimeRange: { from: 300, to: 0 }
             model:
-              expr: "(rate(process_cpu_seconds_total{job=\"safesite-ai-backend\"}[1m]) / 0.1) * 100"
+              expr: "(rate(process_cpu_seconds_total{job=\"safesite-ai-backend\"}[5m]) / 0.1) * 100"
               instant: true
               refId: A
           - refId: C
@@ -137,7 +137,7 @@ groups:
           description: "One or more Groq API calls failed or returned HTTP 429 in the last 5 minutes."
         data:
           - refId: A
-            datasourceUid: grafanacloud-livelyplum1157-prom
+            datasourceUid: grafanacloud-prom
             relativeTimeRange: { from: 300, to: 0 }
             model:
               expr: "sum(increase(safesite_llm_requests_total{job=\"safesite-ai-backend\",status!=\"success\"}[5m])) or vector(0)"
@@ -165,7 +165,7 @@ groups:
           description: "No metrics received for 30+ minutes. Verify Render Free is awake, GRAFANA_REMOTE_WRITE_* env vars are set, and Render runs commit >= 41ea72b."
         data:
           - refId: A
-            datasourceUid: grafanacloud-livelyplum1157-prom
+            datasourceUid: grafanacloud-prom
             relativeTimeRange: { from: 900, to: 0 }
             model:
               expr: "count(safesite_rag_faiss_vectors{job=\"safesite-ai-backend\"})"

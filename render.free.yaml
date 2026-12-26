@@ -77,3 +77,16 @@ services:
         sync: false
       - key: CORS_ORIGINS
         sync: false
+      # Optional Prometheus /metrics & Grafana Cloud Remote Write (configure in Dashboard)
+      - key: METRICS_ENABLED
+        value: "true"
+      - key: METRICS_TOKEN
+        sync: false
+      - key: GRAFANA_REMOTE_WRITE_ENABLED
+        sync: false
+      - key: GRAFANA_REMOTE_WRITE_URL
+        sync: false
+      - key: GRAFANA_REMOTE_WRITE_USERNAME
+        sync: false
+      - key: GRAFANA_REMOTE_WRITE_API_TOKEN
+        sync: false

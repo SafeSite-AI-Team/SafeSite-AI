@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from app.core.metrics import record_rag_embedding
 from app.workers.protocol import (
     ERR_WORKER_CRASHED,
     ERR_WORKER_TIMEOUT,
@@ -534,6 +535,7 @@ class EmbeddingWorkerClient:
             last_meta = res
 
         combined = np.vstack(chunks_out) if len(chunks_out) > 1 else chunks_out[0]
+        record_rag_embedding(total_latency / 1000.0)
         self._client._cached_health = {  # noqa: SLF001
             "status": "ready",
             "worker": "embedding",

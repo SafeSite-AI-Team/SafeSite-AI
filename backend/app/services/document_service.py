@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from app.core.exceptions import (
     NotFoundError,
     ServiceUnavailableError,
 )
+from app.core.metrics import record_rag_retrieval
 from app.models.common import (
     DOCUMENT_CHUNKS_COLLECTION,
     DOCUMENTS_COLLECTION,
@@ -478,8 +480,14 @@ def retrieve_relevant_chunks(
 
     Returns ``(sources, retrieval_status, warning)`` truthfully without fabricating hits.
     """
+    started = time.perf_counter()
     allowed_doc_ids = _allowed_document_ids_for_user(db, current_user)
     if not allowed_doc_ids:
+        record_rag_retrieval(
+            status="no_indexed_documents",
+            duration_seconds=time.perf_counter() - started,
+            source_count=0,
+        )
         return (
             [],
             "no_indexed_documents",
@@ -500,9 +508,19 @@ def retrieve_relevant_chunks(
             allowed_document_ids=allowed_doc_ids,
         )
     except (EmbeddingUnavailableError, VectorStoreError) as exc:
+        record_rag_retrieval(
+            status="unavailable",
+            duration_seconds=time.perf_counter() - started,
+            source_count=0,
+        )
         return [], "unavailable", str(exc)
 
     if not hits:
+        record_rag_retrieval(
+            status="no_matches",
+            duration_seconds=time.perf_counter() - started,
+            source_count=0,
+        )
         return (
             [],
             "no_matches",
@@ -513,6 +531,11 @@ def retrieve_relevant_chunks(
     try:
         chunk_docs = list(db[DOCUMENT_CHUNKS_COLLECTION].find({"chunk_id": {"$in": chunk_ids}}))
     except PyMongoError as exc:
+        record_rag_retrieval(
+            status="error",
+            duration_seconds=time.perf_counter() - started,
+            source_count=0,
+        )
         raise ServiceUnavailableError(
             message="Database error while loading retrieved document chunks."
         ) from exc
@@ -537,7 +560,18 @@ def retrieve_relevant_chunks(
         )
 
     if not sources:
+        record_rag_retrieval(
+            status="no_matches",
+            duration_seconds=time.perf_counter() - started,
+            source_count=0,
+        )
         return [], "no_matches", "Retrieved vector references were missing in MongoDB."
+    record_rag_retrieval(
+        status="ok",
+        duration_seconds=time.perf_counter() - started,
+        source_count=len(sources),
+        top_score=max(s.score for s in sources),
+    )
     return sources, "ok", None
 
 

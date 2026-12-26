@@ -28,6 +28,7 @@ from app.core.exceptions import (
     NotFoundError,
     ServiceUnavailableError,
 )
+from app.core.metrics import llm_feature_ctx
 from app.models.common import (
     INCIDENT_EXPLANATIONS_COLLECTION,
     SAFETY_RULES_COLLECTION,
@@ -130,6 +131,7 @@ def answer_safety_question(
     )
     messages.append({"role": "user", "content": user_turn})
 
+    feature_token = llm_feature_ctx.set("chat")
     try:
         llm_result = active_llm.generate(
             system_prompt=CHATBOT_SYSTEM_PROMPT,
@@ -138,6 +140,8 @@ def answer_safety_question(
     except Exception as exc:
         _handle_llm_error(exc)
         raise
+    finally:
+        llm_feature_ctx.reset(feature_token)
 
     return ChatResponse(
         answer=llm_result.content,
@@ -268,6 +272,7 @@ def explain_incident(
         "Explain this verified incident following the required sections."
     )
 
+    feature_token = llm_feature_ctx.set("incident_explanation")
     try:
         llm_result = active_llm.generate(
             system_prompt=INCIDENT_EXPLANATION_SYSTEM_PROMPT,
@@ -276,6 +281,8 @@ def explain_incident(
     except Exception as exc:
         _handle_llm_error(exc)
         raise
+    finally:
+        llm_feature_ctx.reset(feature_token)
 
     now = utc_now()
     explanation_doc: dict[str, Any] = {

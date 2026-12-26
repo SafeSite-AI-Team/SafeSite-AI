@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from app.core.config import Settings
+from app.core.metrics import llm_feature_ctx, record_llm_call
 
 logger = logging.getLogger(__name__)
 
@@ -153,12 +154,23 @@ class GroqService:
                     max_completion_tokens=max_tokens,
                     temperature=temp,
                 )
-                latency_ms = round((time.perf_counter() - started) * 1000, 2)
+                latency_s = time.perf_counter() - started
+                latency_ms = round(latency_s * 1000, 2)
                 choices = getattr(response, "choices", None) or []
                 if not choices:
+                    record_llm_call(
+                        model=model,
+                        status="empty_response",
+                        duration_seconds=latency_s,
+                    )
                     raise LLMUnavailableError("Groq API returned an empty completion response.")
                 content = (getattr(choices[0].message, "content", None) or "").strip()
                 if not content:
+                    record_llm_call(
+                        model=model,
+                        status="empty_response",
+                        duration_seconds=latency_s,
+                    )
                     raise LLMUnavailableError("Groq API returned an empty message body.")
 
                 raw_usage = getattr(response, "usage", None)
@@ -171,9 +183,22 @@ class GroqService:
                     }
 
                 resolved_model = str(getattr(response, "model", model) or model)
+                record_llm_call(
+                    model=resolved_model,
+                    status="success",
+                    duration_seconds=latency_s,
+                    usage=usage,
+                    input_cost_per_1m_tokens=self._settings.llm_input_cost_per_1m_tokens,
+                    output_cost_per_1m_tokens=self._settings.llm_output_cost_per_1m_tokens,
+                )
                 logger.info(
                     "Groq completion succeeded.",
-                    extra={"model": resolved_model, "latency_ms": latency_ms},
+                    extra={
+                        "model": resolved_model,
+                        "feature": llm_feature_ctx.get(),
+                        "latency_ms": latency_ms,
+                        **(usage or {}),
+                    },
                 )
                 return LLMResult(
                     content=content,
@@ -184,13 +209,18 @@ class GroqService:
             except (LLMUnavailableError, LLMNotConfiguredError):
                 raise
             except Exception as exc:
+                attempt_s = time.perf_counter() - started
                 if auth_exc and isinstance(exc, auth_exc):
+                    record_llm_call(model=model, status="auth_error", duration_seconds=attempt_s)
                     logger.error("Groq authentication failed.", extra={"model": model})
                     raise LLMUnavailableError(
                         "Groq API authentication failed. Verify GROQ_API_KEY in backend/.env."
                     ) from exc
 
                 if not_found_exc and isinstance(exc, not_found_exc):
+                    record_llm_call(
+                        model=model, status="model_not_found", duration_seconds=attempt_s
+                    )
                     logger.error("Groq model unavailable.", extra={"model": model})
                     raise LLMUnavailableError(
                         f"Configured Groq model '{model}' is not available."
@@ -206,6 +236,7 @@ class GroqService:
                         )
                         time.sleep(backoff)
                         continue
+                    record_llm_call(model=model, status="rate_limited", duration_seconds=attempt_s)
                     logger.error("Groq rate limit exceeded after retries.", extra={"model": model})
                     raise LLMRateLimitError(
                         "Groq API rate limit exceeded. Please retry shortly."
@@ -223,6 +254,9 @@ class GroqService:
                         )
                         time.sleep(backoff)
                         continue
+                    record_llm_call(
+                        model=model, status="timeout_or_connection", duration_seconds=attempt_s
+                    )
                     logger.error(
                         "Groq API request failed after retries.",
                         extra={"error_type": type(exc).__name__},
@@ -233,6 +267,9 @@ class GroqService:
 
                 if status_exc and isinstance(exc, status_exc):
                     status_code = getattr(exc, "status_code", None)
+                    record_llm_call(
+                        model=model, status="api_status_error", duration_seconds=attempt_s
+                    )
                     logger.error(
                         "Groq API returned error status.",
                         extra={"status_code": status_code, "error_type": type(exc).__name__},
@@ -242,6 +279,7 @@ class GroqService:
                     ) from exc
 
                 # Avoid leaking secret-bearing exception strings verbatim.
+                record_llm_call(model=model, status="unexpected_error", duration_seconds=attempt_s)
                 logger.error(
                     "Unexpected Groq client failure.",
                     extra={"error_type": type(exc).__name__},

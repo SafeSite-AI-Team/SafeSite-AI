@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.logging import request_id_ctx
+from app.core.metrics import record_app_exception
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(AppException)
     async def handle_app_exception(_: Request, exc: AppException) -> JSONResponse:
+        record_app_exception(exc.error_code, exc.status_code)
         logger.warning(
             "Handled application exception.",
             extra={"error_code": exc.error_code, "status_code": exc.status_code},
@@ -152,6 +154,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_exception(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+        record_app_exception(f"http_{exc.status_code}", exc.status_code)
         return JSONResponse(
             status_code=exc.status_code,
             content=_error_payload(
@@ -162,6 +165,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        record_app_exception("validation_error", status.HTTP_422_UNPROCESSABLE_CONTENT)
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=_error_payload(
@@ -173,6 +177,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
+        record_app_exception("internal_server_error", status.HTTP_500_INTERNAL_SERVER_ERROR)
         logger.exception(
             "Unhandled server exception.",
             extra={"path": request.url.path, "method": request.method},

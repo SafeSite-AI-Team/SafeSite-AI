@@ -138,6 +138,12 @@ class Settings(BaseSettings):
     auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
     camera_probe_timeout_seconds: float = Field(default=3.0, ge=0.5, le=15.0)
 
+    # --- Prometheus Monitoring & Optional LLM Cost Estimation ---
+    metrics_enabled: bool = True
+    metrics_token: SecretStr = SecretStr("")
+    llm_input_cost_per_1m_tokens: float = Field(default=0.0, ge=0.0)
+    llm_output_cost_per_1m_tokens: float = Field(default=0.0, ge=0.0)
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> list[str]:

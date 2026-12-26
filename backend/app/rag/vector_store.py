@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 
+from app.core.metrics import set_faiss_vector_count
 from app.rag.embeddings import normalize_vectors
 
 logger = logging.getLogger(__name__)
@@ -154,6 +155,7 @@ class FAISSVectorStore:
         faiss.write_index(self._index, str(tmp_index))
         os.replace(tmp_index, self._index_path)
         _atomic_write_json(self._meta_path, meta_payload)
+        set_faiss_vector_count(int(self._index.ntotal) if self._index is not None else 0)
 
     def add_chunks(
         self,
@@ -356,6 +358,7 @@ class FAISSVectorStore:
                 self._loaded = False
                 self._load_locked()
                 count = int(self._index.ntotal) if self._index is not None else 0
+                set_faiss_vector_count(count)
                 return {
                     "faiss_installed": True,
                     "index_exists": self._index_path.is_file(),

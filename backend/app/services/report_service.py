@@ -31,6 +31,7 @@ from app.core.exceptions import (
     NotFoundError,
     ServiceUnavailableError,
 )
+from app.core.metrics import llm_feature_ctx
 from app.models.common import (
     CAMERAS_COLLECTION,
     INCIDENTS_COLLECTION,
@@ -224,6 +225,7 @@ def generate_report(
                 f"{json.dumps(payload, indent=2)}\n\n"
                 "Write a concise safety narrative strictly from the verified statistics above."
             )
+            feature_token = llm_feature_ctx.set("report_narrative")
             try:
                 res = active_llm.generate(
                     system_prompt=REPORT_NARRATIVE_SYSTEM_PROMPT,
@@ -235,6 +237,8 @@ def generate_report(
             except (LLMNotConfiguredError, LLMUnavailableError, LLMRateLimitError) as exc:
                 narrative_status = "unavailable"
                 narrative_warning = f"Narrative generation skipped: {exc}"
+            finally:
+                llm_feature_ctx.reset(feature_token)
 
     settings.ensure_storage_dirs()
     report_id = f"rep_{uuid.uuid4().hex}"

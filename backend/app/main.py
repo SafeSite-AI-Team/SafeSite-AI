@@ -18,6 +18,14 @@ from app.core.config import Settings, get_settings
 from app.core.database import MongoDBManager, db_manager
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, request_id_ctx
+from app.core.metrics import (
+    METRICS_ROUTE_PATH,
+    normalize_route_label,
+    record_auth_rate_limited,
+    record_http_request,
+    render_metrics,
+    verify_metrics_bearer_token,
+)
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.schemas.health import HealthResponse, RootResponse
 from app.services.db_init import (
@@ -133,6 +141,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     window_seconds=cfg.auth_rate_limit_window_seconds,
                 )
                 if not allowed:
+                    duration_s = time.perf_counter() - started
+                    duration_ms = round(duration_s * 1000, 2)
+                    record_auth_rate_limited(request.url.path)
+                    record_http_request(
+                        method=request.method,
+                        route=request.url.path,
+                        status_code=429,
+                        duration_seconds=duration_s,
+                    )
+                    logger.warning(
+                        "HTTP request rate-limited.",
+                        extra={
+                            "method": request.method,
+                            "path": request.url.path,
+                            "status_code": 429,
+                            "duration_ms": duration_ms,
+                        },
+                    )
                     return JSONResponse(
                         status_code=429,
                         headers={
@@ -152,8 +178,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         },
                     )
 
-            response = await call_next(request)
-            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            try:
+                response = await call_next(request)
+            except Exception:
+                duration_s = time.perf_counter() - started
+                record_http_request(
+                    method=request.method,
+                    route=normalize_route_label(request.scope, api_prefix=cfg.api_v1_prefix),
+                    status_code=500,
+                    duration_seconds=duration_s,
+                )
+                raise
+            duration_s = time.perf_counter() - started
+            duration_ms = round(duration_s * 1000, 2)
+            record_http_request(
+                method=request.method,
+                route=normalize_route_label(request.scope, api_prefix=cfg.api_v1_prefix),
+                status_code=response.status_code,
+                duration_seconds=duration_s,
+            )
             response.headers["X-Request-ID"] = req_id
             response.headers.setdefault("X-Content-Type-Options", "nosniff")
             response.headers.setdefault("X-Frame-Options", "DENY")
@@ -206,6 +249,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         manager: MongoDBManager = Depends(get_db_manager),
     ) -> HealthResponse:
         return await health_check(settings=current_settings, manager=manager)
+
+    @application.get(
+        METRICS_ROUTE_PATH,
+        include_in_schema=False,
+    )
+    async def prometheus_metrics(request: Request) -> Response:
+        from fastapi.responses import JSONResponse  # noqa: PLC0415
+
+        expected_token = cfg.metrics_token.get_secret_value().strip()
+        if not cfg.metrics_enabled or not expected_token:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": {
+                        "code": "metrics_disabled",
+                        "message": "Metrics endpoint is disabled.",
+                    }
+                },
+            )
+        if not verify_metrics_bearer_token(request.headers.get("Authorization"), expected_token):
+            return JSONResponse(
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+                content={
+                    "error": {
+                        "code": "unauthorized",
+                        "message": "Valid bearer token required.",
+                    }
+                },
+            )
+        payload, media_type = render_metrics()
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store"},
+        )
 
     return application
 

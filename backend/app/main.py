@@ -76,6 +76,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings if settings is not None else get_settings()
     configure_logging(log_level=cfg.log_level, log_format=cfg.log_format)
 
+    expose_docs = cfg.app_env != "production" or cfg.debug
     application = FastAPI(
         title=cfg.app_name,
         version=cfg.app_version,
@@ -83,9 +84,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Intelligent construction-site safety monitoring and incident management API. "
             "Phase 4: Generative AI, RAG, Safety Chatbot & Intelligent Reporting."
         ),
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url="/docs" if expose_docs else None,
+        redoc_url="/redoc" if expose_docs else None,
+        openapi_url="/openapi.json" if expose_docs else None,
         lifespan=lifespan,
     )
 
@@ -93,8 +94,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
         allow_credentials=cfg.cors_allow_credentials,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        allow_headers=["Authorization", "Content-Type", "Accept", "X-Request-ID"],
+        expose_headers=["X-Request-ID", "Retry-After", "Content-Disposition"],
     )
 
     auth_limiter = SlidingWindowRateLimiter()
@@ -190,7 +192,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             environment=current_settings.app_env,
             status="running",
             api_v1_prefix=current_settings.api_v1_prefix,
-            docs_url="/docs",
+            docs_url=application.docs_url,
         )
 
     @application.get(

@@ -1,0 +1,103 @@
+# =============================================================================
+# SafeSite AI — Render Blueprint Specification (Phase 2)
+# =============================================================================
+# IMPORTANT:
+# - No secrets are stored in this file. Every secret uses `sync: false` and must
+#   be entered in the Render Dashboard.
+# - Persistent Disk requires a paid Render plan and locks this service to
+#   numInstances: 1 (matching single-worker WorkerManager, local FAISS sidecar,
+#   and in-memory auth rate limiter).
+# - Minimum recommended plan for FastAPI + lazy Embedding/Vision workers:
+#   `standard` (2 GB RAM). Free/Starter (512 MB) will OOM-kill PyTorch workers.
+# - Ultralytics YOLO26n is AGPL-3.0. Dockerfile defaults
+#   INSTALL_ULTRALYTICS=false; opt in explicitly via Docker build args ONLY
+#   after confirming academic/AGPL-3.0 or Enterprise licensing compliance.
+# =============================================================================
+
+services:
+  - type: web
+    name: safesite-ai-backend
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: standard
+    numInstances: 1
+    healthCheckPath: /api/v1/health
+    autoDeploy: false
+    disk:
+      name: safesite-storage
+      mountPath: /var/data/safesite_ai
+      sizeGB: 20
+    envVars:
+      - key: APP_NAME
+        value: SafeSite AI
+      - key: APP_VERSION
+        value: 0.1.0
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: API_V1_PREFIX
+        value: /api/v1
+      - key: HOST
+        value: 0.0.0.0
+      - key: LOG_LEVEL
+        value: INFO
+      - key: LOG_FORMAT
+        value: json
+      - key: DATABASE_NAME
+        value: safesite_ai
+      - key: FORWARDED_ALLOW_IPS
+        value: "*"
+      # Explicit opt-in gate for AGPL-3.0 Ultralytics (Render passes envVars as Docker build args).
+      # Keep "false" until licensing authorization is confirmed.
+      - key: INSTALL_ULTRALYTICS
+        value: "false"
+      # Persistent Disk storage paths (NOT ephemeral container disk)
+      - key: STORAGE_DIR
+        value: /var/data/safesite_ai
+      - key: UPLOAD_DIR
+        value: /var/data/safesite_ai/uploads
+      - key: EVIDENCE_DIR
+        value: /var/data/safesite_ai/evidence
+      - key: REPORTS_DIR
+        value: /var/data/safesite_ai/reports
+      - key: DOCUMENTS_DIR
+        value: /var/data/safesite_ai/documents
+      - key: FAISS_DIR
+        value: /var/data/safesite_ai/faiss
+      - key: MODELS_DIR
+        value: /var/data/safesite_ai/models
+      - key: FAISS_INDEX_PATH
+        value: /var/data/safesite_ai/faiss/index.faiss
+      - key: YOLO_MODEL_PATH
+        value: /var/data/safesite_ai/models/best.pt
+      - key: HF_HOME
+        value: /var/data/safesite_ai/hf_cache
+      - key: YOLO_CONFIG_DIR
+        value: /var/data/safesite_ai/yolo_config
+      # Security & rate-limiting defaults
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: JWT_ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "30"
+      - key: AUTH_RATE_LIMIT_ENABLED
+        value: "true"
+      - key: AUTH_RATE_LIMIT_MAX_REQUESTS
+        value: "10"
+      - key: AUTH_RATE_LIMIT_WINDOW_SECONDS
+        value: "60"
+      # Secrets & environment-specific values — configure in Render Dashboard ONLY
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET_KEY
+        sync: false
+      - key: CAMERA_ENCRYPTION_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false

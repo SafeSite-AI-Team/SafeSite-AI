@@ -16,7 +16,7 @@ class RootResponse(BaseModel):
     environment: str = Field(..., examples=["development"])
     status: Literal["running"] = "running"
     api_v1_prefix: str = Field(..., examples=["/api/v1"])
-    docs_url: str = Field(..., examples=["/docs"])
+    docs_url: str | None = Field(default=None, examples=["/docs"])
 
 
 class HealthResponse(BaseModel):

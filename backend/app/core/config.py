@@ -270,6 +270,34 @@ class Settings(BaseSettings):
             raise ValueError("RAG_CHUNK_OVERLAP must be less than RAG_CHUNK_SIZE.")
         return self
 
+    @model_validator(mode="after")
+    def validate_production_security(self) -> Settings:
+        """Enforce stricter security defaults when ``APP_ENV=production``.
+
+        Preserves unconfigured startup for initial ``/api/v1/health`` checks,
+        but fails fast on overtly insecure configured values.
+        """
+        if self.app_env != "production":
+            return self
+        if "*" in self.cors_origins:
+            raise ValueError("CORS_ORIGINS cannot contain wildcard '*' when APP_ENV=production.")
+        jwt_secret = self.jwt_secret_key.get_secret_value().strip()
+        if jwt_secret and len(jwt_secret) < 32:
+            raise ValueError(
+                "JWT_SECRET_KEY must be at least 32 characters when APP_ENV=production."
+            )
+        camera_key = self.camera_encryption_key.get_secret_value().strip()
+        if camera_key:
+            from cryptography.fernet import Fernet  # noqa: PLC0415
+
+            try:
+                Fernet(camera_key.encode("utf-8"))
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    "CAMERA_ENCRYPTION_KEY must be a valid Fernet key when APP_ENV=production."
+                ) from exc
+        return self
+
     @property
     def groq_configured(self) -> bool:
         """Return True when both GROQ_API_KEY and GROQ_MODEL are configured."""

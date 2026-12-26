@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SafeSite AI — Offline Keyframe Annotator</title>
+<style>
+  :root {
+    --bg: #0b1526;
+    --panel: #11223d;
+    --panel-alt: #162c4f;
+    --border: #26416d;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #f97316;
+    --accent-hover: #ea580c;
+    --ok: #22c55e;
+    --warn: #eab308;
+    --err: #ef4444;
+    --info: #38bdf8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; overflow: hidden;
+  }
+  .app { display: grid; grid-template-rows: 52px 1fr; height: 100vh; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .brand-badge {
+    font-size: 10px; font-weight: 700; letter-spacing: .06em;
+    padding: 3px 8px; border-radius: 999px; background: rgba(249,115,22,.18);
+    color: var(--accent); border: 1px solid rgba(249,115,22,.45);
+  }
+  .brand-badge.vault {
+    background: rgba(34,197,94,.16); color: var(--ok); border-color: rgba(34,197,94,.45);
+  }
+  .stats-row { display: flex; align-items: center; gap: 14px; color: var(--muted); font-size: 12px; }
+  .stats-row strong { color: var(--text); font-family: var(--mono); }
+  .workspace { display: grid; grid-template-columns: 248px 1fr 336px; min-height: 0; }
+  aside, .inspector {
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .inspector { border-right: none; border-left: 1px solid var(--border); overflow-y: auto; padding: 12px; gap: 12px; }
+  .panel-head { padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .frame-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+  .frame-item {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 7px 9px; border-radius: 6px; cursor: pointer;
+    border: 1px solid transparent; background: transparent; color: var(--text);
+    text-align: left; width: 100%; font-size: 12px;
+  }
+  .frame-item:hover { background: var(--panel-alt); }
+  .frame-item.active { background: rgba(249,115,22,.16); border-color: var(--accent); }
+  .frame-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .frame-name { font-family: var(--mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .frame-sub { color: var(--muted); font-size: 10px; }
+  .pill { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; }
+  .pill-ok { background: rgba(34,197,94,.2); color: var(--ok); }
+  .pill-noppe { background: rgba(239,68,68,.22); color: #fca5a5; }
+  .pill-unseen { background: rgba(234,179,8,.2); color: #fde047; }
+  .pill-amb { background: rgba(56,189,248,.2); color: #7dd3fc; }
+  .stage-wrap { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #070e1b; }
+  .toolbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .canvas-host {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    overflow: auto; padding: 12px; position: relative;
+  }
+  canvas { border: 1px solid var(--border); background: #050a14; cursor: crosshair; display: block; }
+  button, select, input, textarea {
+    font-family: inherit; font-size: 12px; color: var(--text);
+    background: var(--panel-alt); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 9px;
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0b1526; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button.danger { background: rgba(239,68,68,.18); border-color: rgba(239,68,68,.55); color: #fecaca; }
+  .section {
+    background: var(--panel-alt); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .section h3 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .class-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .cls-btn { display: flex; align-items: center; gap: 6px; justify-content: flex-start; padding: 6px 8px; font-size: 11px; }
+  .cls-btn.active { border-width: 2px; border-color: var(--text); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field label { color: var(--muted); font-size: 11px; }
+  .row-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; min-width: 0; }
+  .row-2 > *, .field input, .field select, .field textarea { min-width: 0; width: 100%; }
+  .person-card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .status-banner {
+    padding: 8px 10px; border-radius: 6px; font-size: 11px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--muted);
+  }
+  .status-banner.ok { border-color: rgba(34,197,94,.5); color: #86efac; }
+  .status-banner.err { border-color: rgba(239,68,68,.6); color: #fca5a5; }
+  .status-banner.warn { border-color: rgba(234,179,8,.6); color: #fde047; }
+  .shortcuts { font-size: 10px; color: var(--muted); line-height: 1.5; }
+  .kbd { font-family: var(--mono); background: var(--bg); border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; color: var(--text); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M4 15a8 8 0 0 1 16 0v2H4v-2Z" fill="#f97316" />
+        <rect x="10.5" y="5" width="3" height="6" rx="1" fill="#0b1526" />
+        <rect x="2" y="16.5" width="20" height="2.8" rx="1.4" fill="#fb923c" />
+      </svg>
+      <span>SafeSite AI Offline Annotator</span>
+      <span id="modeBadge" class="brand-badge">LOCAL</span>
+    </div>
+    <div class="stats-row">
+      <span>Frames: <strong id="statTotal">0</strong></span>
+      <span>Reviewed: <strong id="statReviewed">0</strong></span>
+      <span>No-PPE: <strong id="statNoPpe">0</strong></span>
+      <span>Unseen: <strong id="statUnseen">0</strong></span>
+      <span id="saveState" style="color:#94a3b8;">Ready</span>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside>
+      <div class="panel-head">
+        <label for="qaFilter" style="font-size:11px;color:var(--muted);">QA Filter Queue</label>
+        <select id="qaFilter">
+          <option value="all">All frames</option>
+          <option value="unreviewed">Unreviewed</option>
+          <option value="needs_qa">Needs QA (no-PPE / unseen / amb)</option>
+          <option value="no_ppe">No-PPE flags</option>
+          <option value="unseen">Unseen / occluded</option>
+          <option value="ambiguous">Ambiguous</option>
+        </select>
+      </div>
+      <div id="frameList" class="frame-list"></div>
+    </aside>
+
+    <main class="stage-wrap">
+      <div class="toolbar">
+        <button id="prevBtn" type="button">← Prev (P)</button>
+        <button id="nextBtn" type="button">Next (N) →</button>
+        <button id="copyPrevBtn" type="button">Copy Prev Boxes</button>
+        <button id="undoBtn" type="button">Undo (Z)</button>
+        <button id="zoomBtn" type="button">Zoom: Fit</button>
+        <button id="saveBtn" type="button" class="primary">Save (S)</button>
+        <span id="frameTitle" style="margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--muted);">—</span>
+      </div>
+      <div class="canvas-host" id="canvasHost">
+        <canvas id="canvas"></canvas>
+      </div>
+    </main>
+
+    <section class="inspector">
+      <div class="section">
+        <h3>Target Class (Keys 1–5)</h3>
+        <div id="classGrid" class="class-grid"></div>
+      </div>
+
+      <div class="section">
+        <h3>Selected Box</h3>
+        <div id="selectedBoxInfo" style="color:var(--muted);font-size:11px;">Click a box to select or drag on canvas to draw.</div>
+        <div class="row-2">
+          <div class="field">
+            <label for="boxTrackId">Track ID</label>
+            <input id="boxTrackId" type="number" min="0" step="1" placeholder="optional" />
+          </div>
+          <div class="field">
+            <label for="boxState">PPE State</label>
+            <select id="boxState">
+              <option value="">(none)</option>
+              <option value="worn">worn</option>
+              <option value="not_worn">not_worn</option>
+              <option value="unseen">unseen</option>
+            </select>
+          </div>
+        </div>
+        <button id="deleteBoxBtn" type="button" class="danger" disabled>Delete Selected Box (Del)</button>
+      </div>
+
+      <div class="section">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <h3>Person Attributes (Unseen / Occlusion)</h3>
+          <button id="addPersonBtn" type="button" style="padding:3px 7px;font-size:10px;">+ Person</button>
+        </div>
+        <div id="personList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+
+      <div class="section">
+        <h3>Frame Review &amp; QA Metadata</h3>
+        <div class="field">
+          <label for="reviewStatus">Review Status</label>
+          <select id="reviewStatus">
+            <option value="unlabeled">unlabeled</option>
+            <option value="in_progress">in_progress</option>
+            <option value="labeled">labeled</option>
+            <option value="reviewed">reviewed</option>
+            <option value="ambiguous">ambiguous</option>
+          </select>
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="annotatorId">Annotator ID (no email)</label>
+            <input id="annotatorId" type="text" maxlength="64" placeholder="e.g. ann_01" />
+          </div>
+          <div class="field">
+            <label for="reviewerId">Reviewer ID (no email)</label>
+            <input id="reviewerId" type="text" maxlength="64" placeholder="e.g. rev_01" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="notes">Notes (no PII)</label>
+          <textarea id="notes" rows="2" maxlength="1000" placeholder="Occlusion, lighting, hard negative notes..."></textarea>
+        </div>
+      </div>
+
+      <div id="validationBanner" class="status-banner">No validation run yet.</div>
+
+      <div class="shortcuts">
+        <span class="kbd">1–5</span> class &middot;
+        <span class="kbd">N</span>/<span class="kbd">P</span> nav &middot;
+        <span class="kbd">S</span> save &middot;
+        <span class="kbd">U</span> unseen &middot;
+        <span class="kbd">Z</span> undo &middot;
+        <span class="kbd">Del</span> remove
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const COLORS = {
+    0: "#22c55e",
+    2: "#eab308",
+    5: "#38bdf8",
+    6: "#ef4444",
+    11: "#f97316",
+  };
+  const state = {
+    classes: [],
+    activeClassId: 5,
+    frames: [],
+    currentIndex: -1,
+    currentFrameId: null,
+    boxes: [],
+    prevBoxes: [],
+    persons: [],
+    selectedBoxIdx: -1,
+    undoStack: [],
+    image: null,
+    zoomFit: true,
+    drawing: false,
+    drawStart: null,
+    drawCurrent: null,
+    resizing: null,
+    dirty: false,
+  };
+
+  const HANDLE_RADIUS = 7;
+  const MIN_BOX_NORM = 0.005;
+  const HANDLE_CURSORS = {
+    nw: "nwse-resize",
+    se: "nwse-resize",
+    ne: "nesw-resize",
+    sw: "nesw-resize",
+    n: "ns-resize",
+    s: "ns-resize",
+    e: "ew-resize",
+    w: "ew-resize",
+  };
+
+  function boxCountText(n) {
+    return `${n} ${n === 1 ? "box" : "boxes"}`;
+  }
+
+  const el = (id) => document.getElementById(id);
+  const canvas = el("canvas");
+  const ctx = canvas.getContext("2d");
+
+  function setBanner(text, kind) {
+    const b = el("validationBanner");
+    b.textContent = text;
+    b.className = "status-banner" + (kind ? " " + kind : "");
+  }
+
+  function setSaveState(text) {
+    el("saveState").textContent = text;
+  }
+
+  function pushUndo() {
+    state.undoStack.push(JSON.stringify(state.boxes));
+    if (state.undoStack.length > 30) state.undoStack.shift();
+  }
+
+  function classNameOf(cid) {
+    const found = state.classes.find((c) => c.id === cid);
+    return found ? found.name : String(cid);
+  }
+
+  function renderClassButtons() {
+    const grid = el("classGrid");
+    grid.replaceChildren();
+    state.classes.forEach((cls, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cls-btn" + (state.activeClassId === cls.id ? " active" : "");
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      dot.style.background = COLORS[cls.id] || "#f97316";
+      const label = document.createElement("span");
+      label.textContent = `${idx + 1}: ${cls.name} (${cls.id})`;
+      btn.append(dot, label);
+      btn.addEventListener("click", () => {
+        state.activeClassId = cls.id;
+        renderClassButtons();
+      });
+      grid.appendChild(btn);
+    });
+  }
+
+  function renderFrameList() {
+    const host = el("frameList");
+    host.replaceChildren();
+    state.frames.forEach((f, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "frame-item" + (idx === state.currentIndex ? " active" : "");
+      const meta = document.createElement("div");
+      meta.className = "frame-meta";
+      const name = document.createElement("span");
+      name.className = "frame-name";
+      name.textContent = f.name;
+      const sub = document.createElement("span");
+      sub.className = "frame-sub";
+      sub.textContent = `${f.clip_id} • ${f.box_count} boxes • ${f.review_status}`;
+      meta.append(name, sub);
+
+      const badges = document.createElement("div");
+      badges.style.display = "flex";
+      badges.style.gap = "3px";
+      if (f.has_no_ppe) {
+        const p = document.createElement("span");
+        p.className = "pill pill-noppe";
+        p.textContent = "!";
+        badges.appendChild(p);
+      }
+      if (f.has_unseen) {
+        const p = document.createElement("span");
+        p.className = "pill pill-unseen";
+        p.textContent = "U";
+        badges.appendChild(p);
+      }
+      if (f.review_status === "ambiguous") {
+        const p = document.createElement("span");
+        p.className = "pill pill-amb";
+        p.textContent = "?";
+        badges.appendChild(p);
+      } else if (f.review_status === "reviewed") {
+        const p = document.createElement("span");
+        p.className = "pill pill-ok";
+        p.textContent = "✓";
+        badges.appendChild(p);
+      }
+      btn.append(meta, badges);
+      btn.addEventListener("click", () => loadFrameAt(idx));
+      host.appendChild(btn);
+    });
+  }
+
+  function renderSelectedBoxInspector() {
+    const info = el("selectedBoxInfo");
+    const delBtn = el("deleteBoxBtn");
+    const tid = el("boxTrackId");
+    const bst = el("boxState");
+    const b = state.boxes[state.selectedBoxIdx];
+    if (!b) {
+      info.textContent = "Click a box to select or drag on canvas to draw.";
+      delBtn.disabled = true;
+      tid.value = "";
+      bst.value = "";
+      tid.disabled = true;
+      bst.disabled = true;
+      return;
+    }
+    info.textContent = `${classNameOf(b.class_id)} (id=${b.class_id}) xc=${b.xc.toFixed(3)} yc=${b.yc.toFixed(3)} w=${b.w.toFixed(3)} h=${b.h.toFixed(3)}`;
+    delBtn.disabled = false;
+    tid.disabled = false;
+    bst.disabled = false;
+    tid.value = b.track_id === null || b.track_id === undefined ? "" : String(b.track_id);
+    bst.value = b.state || "";
+  }
+
+  function renderPersons() {
+    const list = el("personList");
+    list.replaceChildren();
+    if (!state.persons.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "var(--muted)";
+      empty.style.fontSize = "11px";
+      empty.textContent = "No per-person attribute rows yet.";
+      list.appendChild(empty);
+      return;
+    }
+    state.persons.forEach((p, idx) => {
+      const card = document.createElement("div");
+      card.className = "person-card";
+
+      const head = document.createElement("div");
+      head.style.display = "flex";
+      head.style.justifyContent = "space-between";
+      head.style.alignItems = "center";
+      const title = document.createElement("strong");
+      title.style.fontSize = "11px";
+      title.textContent = `Person #${idx + 1}`;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "danger";
+      rm.style.padding = "2px 6px";
+      rm.style.fontSize = "10px";
+      rm.textContent = "Remove";
+      rm.addEventListener("click", () => {
+        state.persons.splice(idx, 1);
+        state.dirty = true;
+        renderPersons();
+      });
+      head.append(title, rm);
+
+      const rowTop = document.createElement("div");
+      rowTop.className = "row-2";
+      const tidInput = document.createElement("input");
+      tidInput.type = "number";
+      tidInput.min = "0";
+      tidInput.placeholder = "Track ID";
+      tidInput.value = p.track_id === null || p.track_id === undefined ? "" : String(p.track_id);
+      tidInput.addEventListener("input", () => {
+        p.track_id = tidInput.value === "" ? null : parseInt(tidInput.value, 10);
+        state.dirty = true;
+      });
+      const distSel = document.createElement("select");
+      ["near", "mid", "far", "unknown"].forEach((d) => {
+        const opt = document.createElement("option");
+        opt.value = d; opt.textContent = `dist: ${d}`;
+        distSel.appendChild(opt);
+      });
+      distSel.value = p.distance_bin || "unknown";
+      distSel.addEventListener("change", () => { p.distance_bin = distSel.value; state.dirty = true; });
+      rowTop.append(tidInput, distSel);
+
+      const rowStates = document.createElement("div");
+      rowStates.className = "row-2";
+      const hSel = document.createElement("select");
+      const vSel = document.createElement("select");
+      ["worn", "not_worn", "unseen"].forEach((s) => {
+        const oh = document.createElement("option");
+        oh.value = s; oh.textContent = `helmet: ${s}`;
+        hSel.appendChild(oh);
+        const ov = document.createElement("option");
+        ov.value = s; ov.textContent = `vest: ${s}`;
+        vSel.appendChild(ov);
+      });
+      hSel.value = p.helmet_state || "unseen";
+      vSel.value = p.vest_state || "unseen";
+      hSel.addEventListener("change", () => { p.helmet_state = hSel.value; state.dirty = true; });
+      vSel.addEventListener("change", () => { p.vest_state = vSel.value; state.dirty = true; });
+      rowStates.append(hSel, vSel);
+
+      const hnLabel = document.createElement("label");
+      hnLabel.style.display = "flex";
+      hnLabel.style.alignItems = "center";
+      hnLabel.style.gap = "6px";
+      hnLabel.style.fontSize = "11px";
+      hnLabel.style.color = "var(--muted)";
+      const hnChk = document.createElement("input");
+      hnChk.type = "checkbox";
+      hnChk.checked = Boolean(p.hard_negative);
+      hnChk.addEventListener("change", () => { p.hard_negative = hnChk.checked; state.dirty = true; });
+      hnLabel.append(hnChk, document.createTextNode("Hard negative (reflective distractor / background)"));
+
+      card.append(head, rowTop, rowStates, hnLabel);
+      list.appendChild(card);
+    });
+  }
+
+  function layoutCanvas() {
+    if (!state.image) return;
+    const host = el("canvasHost");
+    const maxW = Math.max(240, host.clientWidth - 28);
+    const maxH = Math.max(200, host.clientHeight - 28);
+    let scale = 1;
+    if (state.zoomFit) {
+      scale = Math.min(maxW / state.image.naturalWidth, maxH / state.image.naturalHeight, 2.5);
+    }
+    canvas.width = Math.max(1, Math.round(state.image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(state.image.naturalHeight * scale));
+    draw();
+  }
+
+  function boxHandlesPx(b) {
+    const x1 = (b.xc - b.w / 2) * canvas.width;
+    const y1 = (b.yc - b.h / 2) * canvas.height;
+    const x2 = x1 + b.w * canvas.width;
+    const y2 = y1 + b.h * canvas.height;
+    const xm = (x1 + x2) / 2;
+    const ym = (y1 + y2) / 2;
+    return [
+      { key: "nw", x: x1, y: y1 },
+      { key: "n", x: xm, y: y1 },
+      { key: "ne", x: x2, y: y1 },
+      { key: "e", x: x2, y: ym },
+      { key: "se", x: x2, y: y2 },
+      { key: "s", x: xm, y: y2 },
+      { key: "sw", x: x1, y: y2 },
+      { key: "w", x: x1, y: ym },
+    ];
+  }
+
+  function hitTestHandle(px, py) {
+    const b = state.boxes[state.selectedBoxIdx];
+    if (!b) return null;
+    for (const h of boxHandlesPx(b)) {
+      if (Math.abs(px - h.x) <= HANDLE_RADIUS && Math.abs(py - h.y) <= HANDLE_RADIUS) {
+        return h.key;
+      }
+    }
+    return null;
+  }
+
+  function syncPersonBbox(prevNorm, nextNorm) {
+    if (!prevNorm) return;
+    for (const p of state.persons) {
+      if (!Array.isArray(p.bbox_norm) || p.bbox_norm.length !== 4) continue;
+      const close = prevNorm.every((v, i) => Math.abs(v - p.bbox_norm[i]) < 0.002);
+      if (close) {
+        p.bbox_norm = nextNorm.slice();
+        break;
+      }
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!state.image) return;
+    ctx.drawImage(state.image, 0, 0, canvas.width, canvas.height);
+
+    // Pass 1: box outlines and selection fill
+    state.boxes.forEach((b, idx) => {
+      const color = COLORS[b.class_id] || "#f97316";
+      const x = (b.xc - b.w / 2) * canvas.width;
+      const y = (b.yc - b.h / 2) * canvas.height;
+      const w = b.w * canvas.width;
+      const h = b.h * canvas.height;
+      const selected = idx === state.selectedBoxIdx;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = selected ? 3 : 2;
+      ctx.strokeRect(x, y, w, h);
+      if (selected) {
+        ctx.fillStyle = "rgba(255,255,255,.12)";
+        ctx.fillRect(x, y, w, h);
+      }
+    });
+
+    // Pass 2: label tags (selected box drawn last so tags stay readable)
+    const labelOrder = state.boxes.map((_, idx) => idx);
+    if (state.selectedBoxIdx >= 0 && state.selectedBoxIdx < state.boxes.length) {
+      labelOrder.sort((a, b) => (a === state.selectedBoxIdx ? 1 : b === state.selectedBoxIdx ? -1 : a - b));
+    }
+    labelOrder.forEach((idx) => {
+      const b = state.boxes[idx];
+      const color = COLORS[b.class_id] || "#f97316";
+      const x = (b.xc - b.w / 2) * canvas.width;
+      const y = (b.yc - b.h / 2) * canvas.height;
+      const tag = `${classNameOf(b.class_id)}${b.track_id !== null && b.track_id !== undefined ? " #" + b.track_id : ""}`;
+      ctx.font = "bold 11px ui-monospace, monospace";
+      const tw = ctx.measureText(tag).width + 8;
+      const ly = Math.max(0, y - 16);
+      ctx.fillStyle = color;
+      ctx.fillRect(x, ly, tw, 16);
+      ctx.fillStyle = "#0b1526";
+      ctx.fillText(tag, x + 4, ly + 12);
+    });
+
+    // Pass 3: 8 resize handles on the selected box
+    const selectedBox = state.boxes[state.selectedBoxIdx];
+    if (selectedBox) {
+      for (const h of boxHandlesPx(selectedBox)) {
+        ctx.fillStyle = "#f8fafc";
+        ctx.strokeStyle = COLORS[selectedBox.class_id] || "#f97316";
+        ctx.lineWidth = 2;
+        ctx.fillRect(h.x - 4, h.y - 4, 8, 8);
+        ctx.strokeRect(h.x - 4, h.y - 4, 8, 8);
+      }
+    }
+
+    if (state.drawing && state.drawStart && state.drawCurrent) {
+      const x = Math.min(state.drawStart.x, state.drawCurrent.x);
+      const y = Math.min(state.drawStart.y, state.drawCurrent.y);
+      const w = Math.abs(state.drawCurrent.x - state.drawStart.x);
+      const h = Math.abs(state.drawCurrent.y - state.drawStart.y);
+      ctx.strokeStyle = COLORS[state.activeClassId] || "#f97316";
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, w, h);
+      ctx.setLineDash([]);
+    }
+  }
+
+  function pointerPos(evt) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(canvas.width, evt.clientX - rect.left)),
+      y: Math.max(0, Math.min(canvas.height, evt.clientY - rect.top)),
+    };
+  }
+
+  function hitTestBox(px, py) {
+    for (let i = state.boxes.length - 1; i >= 0; i -= 1) {
+      const b = state.boxes[i];
+      const x1 = (b.xc - b.w / 2) * canvas.width;
+      const y1 = (b.yc - b.h / 2) * canvas.height;
+      const x2 = x1 + b.w * canvas.width;
+      const y2 = y1 + b.h * canvas.height;
+      if (px >= x1 && px <= x2 && py >= y1 && py <= y2) return i;
+    }
+    return -1;
+  }
+
+  canvas.addEventListener("mousedown", (evt) => {
+    if (!state.image || evt.button !== 0) return;
+    const pt = pointerPos(evt);
+    const handle = hitTestHandle(pt.x, pt.y);
+    if (handle) {
+      const b = state.boxes[state.selectedBoxIdx];
+      pushUndo();
+      state.resizing = {
+        idx: state.selectedBoxIdx,
+        handle,
+        x1: b.xc - b.w / 2,
+        y1: b.yc - b.h / 2,
+        x2: b.xc + b.w / 2,
+        y2: b.yc + b.h / 2,
+        origNorm: [b.xc, b.yc, b.w, b.h],
+      };
+      return;
+    }
+    state.drawing = true;
+    state.drawStart = pt;
+    state.drawCurrent = pt;
+  });
+
+  canvas.addEventListener("mousemove", (evt) => {
+    const pt = pointerPos(evt);
+    if (state.resizing) {
+      const r = state.resizing;
+      const b = state.boxes[r.idx];
+      if (!b) return;
+      const nx = Math.max(0, Math.min(1, pt.x / canvas.width));
+      const ny = Math.max(0, Math.min(1, pt.y / canvas.height));
+      if (r.handle.includes("w")) r.x1 = Math.max(0, Math.min(r.x2 - MIN_BOX_NORM, nx));
+      if (r.handle.includes("e")) r.x2 = Math.min(1, Math.max(r.x1 + MIN_BOX_NORM, nx));
+      if (r.handle.includes("n")) r.y1 = Math.max(0, Math.min(r.y2 - MIN_BOX_NORM, ny));
+      if (r.handle.includes("s")) r.y2 = Math.min(1, Math.max(r.y1 + MIN_BOX_NORM, ny));
+      b.w = Math.max(MIN_BOX_NORM, Math.min(1, r.x2 - r.x1));
+      b.h = Math.max(MIN_BOX_NORM, Math.min(1, r.y2 - r.y1));
+      b.xc = Math.max(0, Math.min(1, r.x1 + b.w / 2));
+      b.yc = Math.max(0, Math.min(1, r.y1 + b.h / 2));
+      state.dirty = true;
+      setSaveState("Unsaved changes");
+      renderSelectedBoxInspector();
+      draw();
+      return;
+    }
+    if (state.drawing) {
+      state.drawCurrent = pt;
+      draw();
+      return;
+    }
+    const hoverHandle = hitTestHandle(pt.x, pt.y);
+    canvas.style.cursor = hoverHandle ? HANDLE_CURSORS[hoverHandle] : "crosshair";
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (state.resizing) {
+      const r = state.resizing;
+      const b = state.boxes[r.idx];
+      state.resizing = null;
+      if (b && b.class_id === 5) {
+        syncPersonBbox(r.origNorm, [b.xc, b.yc, b.w, b.h]);
+      }
+      renderSelectedBoxInspector();
+      draw();
+      return;
+    }
+    if (!state.drawing || !state.drawStart || !state.drawCurrent) return;
+    state.drawing = false;
+    const dx = Math.abs(state.drawCurrent.x - state.drawStart.x);
+    const dy = Math.abs(state.drawCurrent.y - state.drawStart.y);
+    if (dx < 6 || dy < 6) {
+      state.selectedBoxIdx = hitTestBox(state.drawStart.x, state.drawStart.y);
+      renderSelectedBoxInspector();
+      draw();
+      return;
+    }
+    pushUndo();
+    const x1 = Math.min(state.drawStart.x, state.drawCurrent.x) / canvas.width;
+    const y1 = Math.min(state.drawStart.y, state.drawCurrent.y) / canvas.height;
+    const x2 = Math.max(state.drawStart.x, state.drawCurrent.x) / canvas.width;
+    const y2 = Math.max(state.drawStart.y, state.drawCurrent.y) / canvas.height;
+    const bw = Math.max(0.001, Math.min(1, x2 - x1));
+    const bh = Math.max(0.001, Math.min(1, y2 - y1));
+    const xc = Math.max(0, Math.min(1, x1 + bw / 2));
+    const yc = Math.max(0, Math.min(1, y1 + bh / 2));
+    const box = {
+      class_id: state.activeClassId,
+      class_name: classNameOf(state.activeClassId),
+      xc, yc, w: bw, h: bh,
+      track_id: null,
+      state: state.activeClassId === 6 || state.activeClassId === 11 ? "not_worn" : null,
+    };
+    state.boxes.push(box);
+    state.selectedBoxIdx = state.boxes.length - 1;
+    if (state.activeClassId === 5) {
+      state.persons.push({
+        track_id: null,
+        helmet_state: "unseen",
+        vest_state: "unseen",
+        distance_bin: "unknown",
+        hard_negative: false,
+        bbox_norm: [xc, yc, bw, bh],
+      });
+      renderPersons();
+    }
+    state.dirty = true;
+    setSaveState("Unsaved changes");
+    renderSelectedBoxInspector();
+    draw();
+  });
+
+  async function refreshSummary() {
+    const res = await fetch("/api/summary");
+    if (!res.ok) return;
+    const s = await res.json();
+    el("statTotal").textContent = String(s.frame_count);
+    el("statReviewed").textContent = String((s.status_counts && s.status_counts.reviewed) || 0);
+    el("statNoPpe").textContent = String(s.no_ppe_frames || 0);
+    el("statUnseen").textContent = String(s.unseen_frames || 0);
+  }
+
+  async function refreshFrames(keepFrameId, opts = {}) {
+    const flt = el("qaFilter").value;
+    const res = await fetch(`/api/frames?filter=${encodeURIComponent(flt)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    state.frames = data.frames || [];
+    let nextIdx = state.frames.length ? 0 : -1;
+    if (keepFrameId !== null && keepFrameId !== undefined) {
+      const found = state.frames.findIndex((f) => f.id === keepFrameId);
+      if (found >= 0) nextIdx = found;
+    }
+    state.currentIndex = nextIdx;
+    renderFrameList();
+    if (nextIdx >= 0) await loadFrameAt(nextIdx, opts);
+    else {
+      state.image = null;
+      state.boxes = [];
+      state.persons = [];
+      el("frameTitle").textContent = "No frames match filter";
+      draw();
+      renderPersons();
+      renderSelectedBoxInspector();
+    }
+  }
+
+  async function loadFrameAt(idx, opts = {}) {
+    if (idx < 0 || idx >= state.frames.length) return;
+    if (state.boxes.length && state.currentFrameId !== state.frames[idx].id) {
+      state.prevBoxes = JSON.parse(JSON.stringify(state.boxes));
+    }
+    state.currentIndex = idx;
+    const frame = state.frames[idx];
+    state.currentFrameId = frame.id;
+    state.selectedBoxIdx = -1;
+    state.undoStack = [];
+    el("frameTitle").textContent = `${frame.clip_id} / ${frame.name}`;
+    renderFrameList();
+
+    const img = new Image();
+    img.onload = () => { state.image = img; layoutCanvas(); };
+    img.src = `/api/image?id=${encodeURIComponent(String(frame.id))}`;
+
+    const res = await fetch(`/api/annotation?id=${encodeURIComponent(String(frame.id))}`);
+    if (!res.ok) { setBanner("Failed to load annotation.", "err"); return; }
+    const data = await res.json();
+    state.boxes = data.boxes || [];
+    const meta = data.meta || {};
+    state.persons = meta.persons || [];
+    el("reviewStatus").value = meta.review_status || "unlabeled";
+    el("annotatorId").value = meta.annotator_id || "";
+    el("reviewerId").value = meta.reviewer_id || "";
+    el("notes").value = meta.notes || "";
+    state.dirty = false;
+    setSaveState(opts.preserveBanner ? "Saved" : "Loaded");
+    renderSelectedBoxInspector();
+    renderPersons();
+    if (!opts.preserveBanner) {
+      if (data.validation) {
+        const v = data.validation;
+        setBanner(
+          v.valid
+            ? `Valid YOLO (${boxCountText(v.box_count)})${v.warnings.length ? " • " + v.warnings.join(" ") : ""}`
+            : `Errors: ${v.errors.join(" ")}`,
+          v.valid ? (v.warnings.length ? "warn" : "ok") : "err"
+        );
+      } else {
+        setBanner("No saved YOLO label yet.", "");
+      }
+    }
+    draw();
+  }
+
+  async function saveCurrent() {
+    if (state.currentFrameId === null) return;
+    const payload = {
+      boxes: state.boxes.map((b) => ({
+        class_id: b.class_id,
+        xc: b.xc, yc: b.yc, w: b.w, h: b.h,
+        track_id: b.track_id === "" ? null : b.track_id,
+        state: b.state || null,
+      })),
+      meta: {
+        persons: state.persons,
+        review_status: el("reviewStatus").value,
+        annotator_id: el("annotatorId").value,
+        reviewer_id: el("reviewerId").value,
+        notes: el("notes").value,
+      },
+    };
+    const res = await fetch(`/api/annotation?id=${encodeURIComponent(String(state.currentFrameId))}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const out = await res.json();
+    if (!res.ok) {
+      setBanner(`Save failed: ${out.error || res.status}`, "err");
+      setSaveState("Error");
+      return;
+    }
+    state.dirty = false;
+    setSaveState("Saved");
+    const v = out.validation;
+    setBanner(
+      v.valid
+        ? `Saved & validated (${boxCountText(v.box_count)})${v.warnings.length ? " • " + v.warnings.join(" ") : ""}`
+        : `Saved with validation errors: ${v.errors.join(" ")}`,
+      v.valid ? (v.warnings.length ? "warn" : "ok") : "err"
+    );
+    await refreshSummary();
+    await refreshFrames(state.currentFrameId, { preserveBanner: true });
+  }
+
+  function deleteSelectedBox() {
+    if (state.selectedBoxIdx < 0 || state.selectedBoxIdx >= state.boxes.length) return;
+    pushUndo();
+    state.boxes.splice(state.selectedBoxIdx, 1);
+    state.selectedBoxIdx = -1;
+    state.dirty = true;
+    setSaveState("Unsaved changes");
+    renderSelectedBoxInspector();
+    draw();
+  }
+
+  function undo() {
+    if (!state.undoStack.length) return;
+    state.boxes = JSON.parse(state.undoStack.pop());
+    state.selectedBoxIdx = -1;
+    state.dirty = true;
+    setSaveState("Unsaved changes");
+    renderSelectedBoxInspector();
+    draw();
+  }
+
+  function markUnseenShortcut() {
+    if (!state.persons.length) return;
+    const p = state.persons[state.persons.length - 1];
+    p.helmet_state = "unseen";
+    p.vest_state = "unseen";
+    state.dirty = true;
+    setSaveState("Marked unseen");
+    renderPersons();
+  }
+
+  el("qaFilter").addEventListener("change", () => refreshFrames(null));
+  el("prevBtn").addEventListener("click", () => loadFrameAt(Math.max(0, state.currentIndex - 1)));
+  el("nextBtn").addEventListener("click", () => loadFrameAt(Math.min(state.frames.length - 1, state.currentIndex + 1)));
+  el("saveBtn").addEventListener("click", saveCurrent);
+  el("deleteBoxBtn").addEventListener("click", deleteSelectedBox);
+  el("undoBtn").addEventListener("click", undo);
+  el("zoomBtn").addEventListener("click", () => {
+    state.zoomFit = !state.zoomFit;
+    el("zoomBtn").textContent = state.zoomFit ? "Zoom: Fit" : "Zoom: 100%";
+    layoutCanvas();
+  });
+  el("copyPrevBtn").addEventListener("click", () => {
+    if (!state.prevBoxes.length) return;
+    pushUndo();
+    state.boxes = JSON.parse(JSON.stringify(state.prevBoxes));
+    state.dirty = true;
+    setSaveState("Copied prev boxes");
+    draw();
+  });
+  el("addPersonBtn").addEventListener("click", () => {
+    state.persons.push({
+      track_id: null, helmet_state: "unseen", vest_state: "unseen",
+      distance_bin: "unknown", hard_negative: false, bbox_norm: null,
+    });
+    state.dirty = true;
+    renderPersons();
+  });
+  el("boxTrackId").addEventListener("input", () => {
+    const b = state.boxes[state.selectedBoxIdx];
+    if (!b) return;
+    b.track_id = el("boxTrackId").value === "" ? null : parseInt(el("boxTrackId").value, 10);
+    state.dirty = true;
+    draw();
+  });
+  el("boxState").addEventListener("change", () => {
+    const b = state.boxes[state.selectedBoxIdx];
+    if (!b) return;
+    b.state = el("boxState").value || null;
+    state.dirty = true;
+  });
+  window.addEventListener("resize", layoutCanvas);
+  window.addEventListener("keydown", (evt) => {
+    const tag = (evt.target && evt.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    const k = evt.key.toLowerCase();
+    if (k >= "1" && k <= "5") {
+      const cls = state.classes[parseInt(k, 10) - 1];
+      if (cls) { state.activeClassId = cls.id; renderClassButtons(); }
+    } else if (k === "n" || evt.key === "ArrowRight") {
+      loadFrameAt(Math.min(state.frames.length - 1, state.currentIndex + 1));
+    } else if (k === "p" || evt.key === "ArrowLeft") {
+      loadFrameAt(Math.max(0, state.currentIndex - 1));
+    } else if (k === "s") {
+      evt.preventDefault();
+      saveCurrent();
+    } else if (k === "u") {
+      markUnseenShortcut();
+    } else if (k === "z") {
+      undo();
+    } else if (evt.key === "Delete" || evt.key === "Backspace") {
+      deleteSelectedBox();
+    }
+  });
+
+  async function init() {
+    const res = await fetch("/api/config");
+    if (!res.ok) { setBanner("Failed to initialize annotator config.", "err"); return; }
+    const cfg = await res.json();
+    state.classes = cfg.classes || [];
+    if (state.classes.length) state.activeClassId = state.classes[2] ? state.classes[2].id : state.classes[0].id;
+    const badge = el("modeBadge");
+    badge.textContent = cfg.mode === "vault" ? "VAULT V:\\" : "SYNTHETIC TEST";
+    if (cfg.mode === "vault") badge.classList.add("vault");
+    renderClassButtons();
+    await refreshSummary();
+    await refreshFrames(null);
+  }
+  init();
+})();
+</script>
+</body>
+</html>

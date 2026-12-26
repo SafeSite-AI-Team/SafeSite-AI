@@ -1,0 +1,35 @@
+[project]
+name = "safesite-ai-backend"
+version = "0.1.0"
+description = "SafeSite AI - Construction-site safety monitoring and incident management backend."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-v --tb=short"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+]
+ignore = [
+    "B008",  # allow FastAPI Depends() in default arguments
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

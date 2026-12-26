@@ -169,3 +169,306 @@ def test_prompt_injection_neutralization_and_delimiters() -> None:
     assert wrapped.startswith("<untrusted_document_context>")
     assert wrapped.endswith("</untrusted_document_context>")
     assert wrapped.count("</untrusted_document_context>") == 1
+
+
+@pytest.mark.asyncio
+async def test_upload_and_rebuild_fail_fast_without_spawning_worker_when_rag_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import io
+    import logging
+    from unittest.mock import MagicMock
+
+    from bson import ObjectId
+    from fastapi import UploadFile
+
+    from app.core.config import Settings
+    from app.core.exceptions import ServiceUnavailableError
+    from app.models.enums import DocumentAccessScope, DocumentStatus, UserRole
+    from app.services import document_service
+    from tests.fake_mongo import FakeDatabase
+
+    fake_db = FakeDatabase()
+    settings = Settings(
+        _env_file=None,
+        storage_dir=tmp_path / "storage",
+        upload_dir=tmp_path / "storage" / "uploads",
+        evidence_dir=tmp_path / "storage" / "evidence",
+        reports_dir=tmp_path / "storage" / "reports",
+        documents_dir=tmp_path / "storage" / "documents",
+        faiss_dir=tmp_path / "storage" / "faiss",
+        faiss_index_path=tmp_path / "storage" / "faiss" / "index.faiss",
+    )
+    user = {"_id": ObjectId(), "role": UserRole.ADMIN.value}
+
+    monkeypatch.setattr(
+        document_service,
+        "_missing_rag_runtime_message",
+        lambda **_: (
+            "Vector indexing unavailable because sentence-transformers, faiss-cpu "
+            "are not installed in this deployment runtime."
+        ),
+    )
+    build_embedder_mock = MagicMock(side_effect=AssertionError("Must not spawn worker!"))
+    monkeypatch.setattr(document_service, "build_embedder", build_embedder_mock)
+
+    upload = UploadFile(
+        filename="ppe.txt",
+        file=io.BytesIO(b"Safety helmets and vests are required in crane zones."),
+        headers={"content-type": "text/plain"},
+    )
+    with caplog.at_level(logging.WARNING):
+        res = await document_service.upload_and_ingest_document(
+            fake_db,
+            file=upload,
+            title="PPE Guide",
+            description=None,
+            access_scope=DocumentAccessScope.ALL_AUTHENTICATED,
+            current_user=user,
+            settings=settings,
+        )
+
+    assert res.status == DocumentStatus.EXTRACTED_ONLY
+    assert res.chunk_count >= 1
+    assert res.indexed_chunk_count == 0
+    assert res.error_message and "sentence-transformers" in res.error_message
+    assert any("Skipping vector indexing" in r.message for r in caplog.records)
+    build_embedder_mock.assert_not_called()
+
+    with pytest.raises(ServiceUnavailableError, match="Knowledge base rebuild failed"):
+        document_service.rebuild_knowledge_base(fake_db, settings=settings)
+    build_embedder_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_upload_rolls_back_faiss_vectors_on_mongodb_update_error(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    from bson import ObjectId
+    from fastapi import UploadFile
+    from pymongo.errors import PyMongoError
+
+    from app.core.config import Settings
+    from app.core.exceptions import ServiceUnavailableError
+    from app.models.enums import DocumentAccessScope, UserRole
+    from app.services import document_service
+    from tests.fake_mongo import FakeDatabase
+
+    class _StubEmbedder:
+        model_name = "stub"
+
+        def embed_texts(self, texts: list[str]) -> np.ndarray:
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+    fake_db = FakeDatabase()
+    store = FAISSVectorStore(index_path=tmp_path / "faiss" / "index.faiss")
+    settings = Settings(
+        _env_file=None,
+        storage_dir=tmp_path / "storage",
+        upload_dir=tmp_path / "storage" / "uploads",
+        evidence_dir=tmp_path / "storage" / "evidence",
+        reports_dir=tmp_path / "storage" / "reports",
+        documents_dir=tmp_path / "storage" / "documents",
+        faiss_dir=tmp_path / "storage" / "faiss",
+        faiss_index_path=tmp_path / "storage" / "faiss" / "index.faiss",
+    )
+    user = {"_id": ObjectId(), "role": UserRole.ADMIN.value}
+
+    chunks_col = fake_db["document_chunks"]
+    original_update_one = chunks_col.update_one
+
+    def _failing_update_one(*args, **kwargs):
+        raise PyMongoError("simulated chunk write failure")
+
+    chunks_col.update_one = _failing_update_one  # type: ignore[method-assign]
+    try:
+        upload = UploadFile(
+            filename="rules.txt",
+            file=io.BytesIO(b"Always inspect scaffolding before climbing."),
+            headers={"content-type": "text/plain"},
+        )
+        with pytest.raises(ServiceUnavailableError, match="vector ID mappings"):
+            await document_service.upload_and_ingest_document(
+                fake_db,
+                file=upload,
+                title="Scaffolding",
+                description=None,
+                access_scope=DocumentAccessScope.ALL_AUTHENTICATED,
+                current_user=user,
+                settings=settings,
+                embedder=_StubEmbedder(),
+                vector_store=store,
+            )
+    finally:
+        chunks_col.update_one = original_update_one  # type: ignore[method-assign]
+
+    assert store.status()["vector_count"] == 0
+
+
+def _build_selectable_text_pdf_bytes(text: str) -> bytes:
+    """Create a valid minimal single-page PDF containing selectable ASCII text."""
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("latin-1")
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        (
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+        ),
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        (
+            f"5 0 obj << /Length {len(stream)} >>\nstream\n".encode("ascii")
+            + stream
+            + b"\nendstream\nendobj\n"
+        ),
+    ]
+    header = b"%PDF-1.4\n"
+    buf = bytearray(header)
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+    buf.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return bytes(buf)
+
+
+@pytest.mark.asyncio
+async def test_pdf_lexical_fallback_rag_rbac_and_delete_when_faiss_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    from bson import ObjectId
+    from fastapi import UploadFile
+
+    from app.core.config import Settings
+    from app.models.enums import DocumentAccessScope, DocumentStatus, UserRole
+    from app.services import document_service
+    from tests.fake_mongo import FakeDatabase
+
+    fake_db = FakeDatabase()
+    settings = Settings(
+        _env_file=None,
+        storage_dir=tmp_path / "storage",
+        upload_dir=tmp_path / "storage" / "uploads",
+        evidence_dir=tmp_path / "storage" / "evidence",
+        reports_dir=tmp_path / "storage" / "reports",
+        documents_dir=tmp_path / "storage" / "documents",
+        faiss_dir=tmp_path / "storage" / "faiss",
+        faiss_index_path=tmp_path / "storage" / "faiss" / "index.faiss",
+    )
+    admin = {"_id": ObjectId(), "role": UserRole.ADMIN.value}
+    supervisor = {"_id": ObjectId(), "role": UserRole.SUPERVISOR.value}
+
+    monkeypatch.setattr(
+        document_service,
+        "_missing_rag_runtime_message",
+        lambda **_: "sentence-transformers and faiss-cpu unavailable.",
+    )
+
+    pub_pdf = _build_selectable_text_pdf_bytes(
+        "Workers must wear ANSI hard hats and high visibility reflective vests in crane zones."
+    )
+    pub_doc = await document_service.upload_and_ingest_document(
+        fake_db,
+        file=UploadFile(
+            filename="crane_ppe.pdf",
+            file=io.BytesIO(pub_pdf),
+            headers={"content-type": "application/pdf"},
+        ),
+        title="Crane Safety PDF",
+        description=None,
+        access_scope=DocumentAccessScope.ALL_AUTHENTICATED,
+        current_user=admin,
+        settings=settings,
+    )
+    assert pub_doc.status == DocumentStatus.EXTRACTED_ONLY
+    assert pub_doc.page_count == 1
+    assert pub_doc.chunk_count >= 1
+
+    admin_pdf = _build_selectable_text_pdf_bytes(
+        "Internal audit confidential penalty schedule for crane violations."
+    )
+    adm_doc = await document_service.upload_and_ingest_document(
+        fake_db,
+        file=UploadFile(
+            filename="audit.pdf",
+            file=io.BytesIO(admin_pdf),
+            headers={"content-type": "application/pdf"},
+        ),
+        title="Admin Audit PDF",
+        description=None,
+        access_scope=DocumentAccessScope.ADMIN_ONLY,
+        current_user=admin,
+        settings=settings,
+    )
+    assert adm_doc.status == DocumentStatus.EXTRACTED_ONLY
+
+    # Supervisor retrieves public PDF with page number citation, never ADMIN_ONLY.
+    sources, status, warning = document_service.retrieve_relevant_chunks(
+        fake_db,
+        query_text="What reflective vests and hard hats are needed in crane zones?",
+        current_user=supervisor,
+        settings=settings,
+    )
+    assert status == "keyword_fallback"
+    assert warning and "lexical search" in warning
+    assert len(sources) == 1
+    assert sources[0].document_id == pub_doc.document_id
+    assert sources[0].page_number == 1
+    assert 0.0 < sources[0].score <= 1.0
+
+    # Unrelated query yields truthful no_matches (no fabricated citations).
+    miss_sources, miss_status, _ = document_service.retrieve_relevant_chunks(
+        fake_db,
+        query_text="quantum astrophysics telescope calibration",
+        current_user=supervisor,
+        settings=settings,
+    )
+    assert miss_sources == []
+    assert miss_status == "no_matches"
+
+    # Admin can match ADMIN_ONLY document via lexical fallback.
+    adm_sources, adm_status, _ = document_service.retrieve_relevant_chunks(
+        fake_db,
+        query_text="confidential audit penalty schedule",
+        current_user=admin,
+        settings=settings,
+    )
+    assert adm_status == "keyword_fallback"
+    assert any(s.document_id == adm_doc.document_id for s in adm_sources)
+
+    # Deleting both documents leaves zero searchable chunks.
+    document_service.delete_document(
+        fake_db,
+        document_id=pub_doc.document_id,
+        settings=settings,
+    )
+    document_service.delete_document(
+        fake_db,
+        document_id=adm_doc.document_id,
+        settings=settings,
+    )
+    empty_sources, empty_status, _ = document_service.retrieve_relevant_chunks(
+        fake_db,
+        query_text="hard hats",
+        current_user=admin,
+        settings=settings,
+    )
+    assert empty_sources == []
+    assert empty_status == "no_indexed_documents"

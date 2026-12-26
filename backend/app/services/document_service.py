@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import logging
 import time
 import uuid
@@ -37,6 +38,7 @@ from app.rag.embeddings import (
     WorkerEmbeddingProvider,
     inspect_embedding_status,
 )
+from app.rag.keyword_search import rank_chunks_bm25
 from app.rag.vector_store import FAISSVectorStore, VectorStoreError
 from app.schemas.ai import SourceReference
 from app.schemas.common import PaginatedResponse
@@ -53,6 +55,7 @@ from app.workers.manager import worker_manager
 logger = logging.getLogger(__name__)
 
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
+_MAX_LEXICAL_FALLBACK_CHUNKS = 2000
 _ALLOWED_DOCUMENT_MIMES = frozenset(
     {
         "application/pdf",
@@ -61,6 +64,26 @@ _ALLOWED_DOCUMENT_MIMES = frozenset(
         "application/octet-stream",
     }
 )
+
+
+def _missing_rag_runtime_message(
+    *,
+    need_embedder: bool = True,
+    need_faiss: bool = True,
+) -> str | None:
+    """Detect missing optional RAG packages without importing Torch or spawning a worker."""
+    missing: list[str] = []
+    if need_embedder and importlib.util.find_spec("sentence_transformers") is None:
+        missing.append("sentence-transformers")
+    if need_faiss and importlib.util.find_spec("faiss") is None:
+        missing.append("faiss-cpu")
+    if not missing:
+        return None
+    pkgs = ", ".join(missing)
+    return (
+        f"Vector indexing unavailable because {pkgs} "
+        f"{'is' if len(missing) == 1 else 'are'} not installed in this deployment runtime."
+    )
 
 
 def build_vector_store(settings: Settings) -> FAISSVectorStore:
@@ -160,6 +183,29 @@ def _ensure_document_access(doc: dict[str, Any], current_user: dict[str, Any]) -
 
 def _allowed_document_ids_for_user(db: Database[Any], current_user: dict[str, Any]) -> set[str]:
     query: dict[str, Any] = {"status": DocumentStatus.INDEXED.value}
+    if not is_admin(current_user):
+        query["access_scope"] = DocumentAccessScope.ALL_AUTHENTICATED.value
+    try:
+        docs = db[DOCUMENTS_COLLECTION].find(query, {"document_id": 1})
+        return {str(d["document_id"]) for d in docs}
+    except PyMongoError as exc:
+        raise ServiceUnavailableError(
+            message="Database error while resolving authorized documents."
+        ) from exc
+
+
+def _allowed_document_ids_for_lexical_fallback(
+    db: Database[Any],
+    current_user: dict[str, Any],
+) -> set[str]:
+    query: dict[str, Any] = {
+        "status": {
+            "$in": [
+                DocumentStatus.INDEXED.value,
+                DocumentStatus.EXTRACTED_ONLY.value,
+            ]
+        }
+    }
     if not is_admin(current_user):
         query["access_scope"] = DocumentAccessScope.ALL_AUTHENTICATED.value
     try:
@@ -316,31 +362,66 @@ async def upload_and_ingest_document(
 
     # Index embeddings into FAISS only if runtime and index are available.
     if chunks:
-        active_embedder = embedder or build_embedder(settings)
-        active_store = vector_store or build_vector_store(settings)
-        try:
-            vectors = active_embedder.embed_texts([c.text for c in chunks])
-            mapping = active_store.add_chunks(
-                chunk_ids=[c.chunk_id for c in chunks],
-                document_id=document_id,
-                embeddings=vectors,
-            )
-            for chunk_id, vector_id in mapping.items():
-                db[DOCUMENT_CHUNKS_COLLECTION].update_one(
-                    {"chunk_id": chunk_id},
-                    {"$set": {"vector_id": vector_id}},
-                )
-            indexed_chunk_count = len(mapping)
-            status = DocumentStatus.INDEXED
-            indexed_at = utc_now()
-        except (EmbeddingUnavailableError, VectorStoreError, ValueError) as exc:
+        missing_msg = _missing_rag_runtime_message(
+            need_embedder=embedder is None,
+            need_faiss=vector_store is None,
+        )
+        added_to_faiss = False
+        active_store: FAISSVectorStore | None = None
+        if missing_msg is not None:
             status = DocumentStatus.EXTRACTED_ONLY
-            error_message = str(exc)
-            warnings.append(f"Document text extracted but not vector-indexed: {exc}")
-        except PyMongoError as exc:
-            raise ServiceUnavailableError(
-                message="Database error while recording vector ID mappings."
-            ) from exc
+            error_message = missing_msg
+            warnings.append(f"Document text extracted but not vector-indexed: {missing_msg}")
+            logger.warning(
+                "Skipping vector indexing; optional RAG packages unavailable.",
+                extra={"document_id": document_id, "reason": missing_msg},
+            )
+        else:
+            active_embedder = embedder or build_embedder(settings)
+            active_store = vector_store or build_vector_store(settings)
+            try:
+                vectors = active_embedder.embed_texts([c.text for c in chunks])
+                mapping = active_store.add_chunks(
+                    chunk_ids=[c.chunk_id for c in chunks],
+                    document_id=document_id,
+                    embeddings=vectors,
+                )
+                added_to_faiss = True
+                for chunk_id, vector_id in mapping.items():
+                    db[DOCUMENT_CHUNKS_COLLECTION].update_one(
+                        {"chunk_id": chunk_id},
+                        {"$set": {"vector_id": vector_id}},
+                    )
+                indexed_chunk_count = len(mapping)
+                status = DocumentStatus.INDEXED
+                indexed_at = utc_now()
+            except (EmbeddingUnavailableError, VectorStoreError, ValueError) as exc:
+                status = DocumentStatus.EXTRACTED_ONLY
+                error_message = str(exc)
+                warnings.append(f"Document text extracted but not vector-indexed: {exc}")
+                logger.warning(
+                    "Document vector indexing failed; stored as EXTRACTED_ONLY.",
+                    extra={"document_id": document_id, "error_type": type(exc).__name__},
+                )
+            except PyMongoError as exc:
+                if added_to_faiss and active_store is not None:
+                    try:
+                        active_store.remove_document(document_id)
+                    except VectorStoreError as rollback_exc:
+                        logger.warning(
+                            "Failed to roll back FAISS vectors after MongoDB error.",
+                            extra={
+                                "document_id": document_id,
+                                "error_type": type(rollback_exc).__name__,
+                            },
+                        )
+                logger.error(
+                    "MongoDB error while recording vector ID mappings.",
+                    extra={"document_id": document_id, "error_type": type(exc).__name__},
+                )
+                raise ServiceUnavailableError(
+                    message="Database error while recording vector ID mappings."
+                ) from exc
 
         update_fields = {
             "status": status.value,
@@ -465,6 +546,87 @@ def delete_document(
     )
 
 
+def _retrieve_via_lexical_fallback(
+    db: Database[Any],
+    *,
+    query_text: str,
+    current_user: dict[str, Any],
+    top_k: int,
+    started: float,
+    reason_message: str,
+) -> tuple[list[SourceReference], str, str | None]:
+    """Match authorized MongoDB chunks with BM25 when FAISS/embeddings are unavailable."""
+    allowed_doc_ids = _allowed_document_ids_for_lexical_fallback(db, current_user)
+    if not allowed_doc_ids:
+        record_rag_retrieval(
+            status="no_indexed_documents",
+            duration_seconds=time.perf_counter() - started,
+            source_count=0,
+        )
+        return (
+            [],
+            "no_indexed_documents",
+            "No uploaded safety documents are available for your account.",
+        )
+
+    try:
+        chunk_docs = list(
+            db[DOCUMENT_CHUNKS_COLLECTION]
+            .find(
+                {"document_id": {"$in": list(allowed_doc_ids)}},
+                {
+                    "document_id": 1,
+                    "document_title": 1,
+                    "chunk_id": 1,
+                    "chunk_index": 1,
+                    "page_number": 1,
+                    "text": 1,
+                },
+            )
+            .limit(_MAX_LEXICAL_FALLBACK_CHUNKS)
+        )
+    except PyMongoError as exc:
+        record_rag_retrieval(
+            status="error",
+            duration_seconds=time.perf_counter() - started,
+            source_count=0,
+        )
+        raise ServiceUnavailableError(
+            message="Database error while searching safety document chunks."
+        ) from exc
+
+    sources = rank_chunks_bm25(chunk_docs, query_text=query_text, top_k=top_k)
+    if not sources:
+        record_rag_retrieval(
+            status="no_matches",
+            duration_seconds=time.perf_counter() - started,
+            source_count=0,
+        )
+        return (
+            [],
+            "no_matches",
+            "No uploaded safety document excerpts matched via lexical search "
+            "(semantic FAISS embeddings are unavailable on this host).",
+        )
+
+    record_rag_retrieval(
+        status="keyword_fallback",
+        duration_seconds=time.perf_counter() - started,
+        source_count=len(sources),
+        top_score=max(s.score for s in sources),
+    )
+    logger.warning(
+        "RAG retrieval used MongoDB lexical fallback (FAISS/embeddings unavailable).",
+        extra={"source_count": len(sources), "reason": reason_message},
+    )
+    return (
+        sources,
+        "keyword_fallback",
+        "Semantic FAISS embeddings are unavailable on this host; "
+        "excerpts were matched using MongoDB lexical search.",
+    )
+
+
 def retrieve_relevant_chunks(
     db: Database[Any],
     *,
@@ -476,11 +638,26 @@ def retrieve_relevant_chunks(
     embedder: EmbeddingProvider | None = None,
     vector_store: FAISSVectorStore | None = None,
 ) -> tuple[list[SourceReference], str, str | None]:
-    """Retrieve authorized semantic chunks from FAISS.
+    """Retrieve authorized semantic chunks from FAISS, or BM25 fallback when unavailable.
 
     Returns ``(sources, retrieval_status, warning)`` truthfully without fabricating hits.
     """
     started = time.perf_counter()
+    k = top_k if top_k is not None else settings.rag_top_k
+    missing_msg = _missing_rag_runtime_message(
+        need_embedder=embedder is None,
+        need_faiss=vector_store is None,
+    )
+    if missing_msg is not None:
+        return _retrieve_via_lexical_fallback(
+            db,
+            query_text=query_text,
+            current_user=current_user,
+            top_k=k,
+            started=started,
+            reason_message=missing_msg,
+        )
+
     allowed_doc_ids = _allowed_document_ids_for_user(db, current_user)
     if not allowed_doc_ids:
         record_rag_retrieval(
@@ -496,7 +673,6 @@ def retrieve_relevant_chunks(
 
     active_embedder = embedder or build_embedder(settings)
     active_store = vector_store or build_vector_store(settings)
-    k = top_k if top_k is not None else settings.rag_top_k
     threshold = min_score if min_score is not None else settings.rag_min_score
 
     try:
@@ -512,6 +688,10 @@ def retrieve_relevant_chunks(
             status="unavailable",
             duration_seconds=time.perf_counter() - started,
             source_count=0,
+        )
+        logger.warning(
+            "RAG retrieval failed; falling back without citations.",
+            extra={"error_type": type(exc).__name__},
         )
         return [], "unavailable", str(exc)
 
@@ -629,6 +809,20 @@ def rebuild_knowledge_base(
     vector_store: FAISSVectorStore | None = None,
 ) -> KnowledgeBaseRebuildResponse:
     """Rebuild the entire FAISS index atomically from MongoDB ``document_chunks``."""
+    missing_msg = _missing_rag_runtime_message(
+        need_embedder=embedder is None,
+        need_faiss=vector_store is None,
+    )
+    if missing_msg is not None:
+        logger.warning(
+            "Knowledge base rebuild rejected; optional RAG packages unavailable.",
+            extra={"reason": missing_msg},
+        )
+        raise ServiceUnavailableError(
+            message="Knowledge base rebuild failed.",
+            detail=missing_msg,
+        )
+
     active_embedder = embedder or build_embedder(settings)
     active_store = vector_store or build_vector_store(settings)
 
@@ -655,6 +849,10 @@ def rebuild_knowledge_base(
         entries = [(str(c["chunk_id"]), str(c["document_id"])) for c in all_chunks]
         mapping = active_store.clear_and_rebuild(entries, vectors)
     except (EmbeddingUnavailableError, VectorStoreError, ValueError) as exc:
+        logger.warning(
+            "Knowledge base rebuild failed during embedding or FAISS write.",
+            extra={"error_type": type(exc).__name__},
+        )
         raise ServiceUnavailableError(
             message="Knowledge base rebuild failed.",
             detail=str(exc),

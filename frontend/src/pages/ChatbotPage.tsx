@@ -153,8 +153,20 @@ export function ChatbotPage() {
 
                   {msg.role === 'assistant' && msg.model && (
                     <div className="row-wrap" style={{ marginTop: 10, gap: 6 }}>
-                      <Badge tone={msg.grounded ? 'success' : 'warning'}>
-                        {msg.grounded ? 'Grounded in manuals' : `Retrieval: ${msg.retrievalStatus}`}
+                      <Badge
+                        tone={
+                          msg.grounded
+                            ? msg.retrievalStatus === 'keyword_fallback'
+                              ? 'info'
+                              : 'success'
+                            : 'warning'
+                        }
+                      >
+                        {msg.grounded
+                          ? msg.retrievalStatus === 'keyword_fallback'
+                            ? 'Grounded (lexical search)'
+                            : 'Grounded in manuals'
+                          : `Retrieval: ${msg.retrievalStatus}`}
                       </Badge>
                       <Badge tone="navy">{msg.model}</Badge>
                       {typeof msg.latencyMs === 'number' && (
@@ -267,7 +279,9 @@ export function ChatbotPage() {
               <div className="kv-item">
                 <div className="kv-label">Embeddings Runtime</div>
                 <div className="kv-value" style={{ fontSize: 12.5 }}>
-                  {kbStatus?.embeddings.ready ? 'Ready (all-MiniLM-L6-v2)' : 'Not loaded / missing'}
+                  {kbStatus?.embeddings.ready
+                    ? 'Ready (all-MiniLM-L6-v2)'
+                    : 'Not installed (lexical DB search active)'}
                 </div>
               </div>
             </div>

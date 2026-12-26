@@ -14,6 +14,7 @@ import { ThemeProvider } from '../context/ThemeContext';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/config';
 import { ChatbotPage } from '../pages/ChatbotPage';
 import { DashboardPage } from '../pages/DashboardPage';
+import { DocumentsPage } from '../pages/DocumentsPage';
 
 vi.mock('../api/ai');
 vi.mock('../api/auth');
@@ -233,5 +234,86 @@ describe('key page states and integrations', () => {
       { role: 'user', content: 'What PPE is required?' },
       { role: 'assistant', content: 'S'.repeat(2000) },
     ]);
+  });
+
+  it('shows runtime unavailability details and KB status errors on DocumentsPage', async () => {
+    vi.mocked(documentsApi.listDocuments).mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 10,
+      pages: 0,
+    });
+    vi.mocked(documentsApi.getKnowledgeBaseStatus)
+      .mockResolvedValueOnce({
+        faiss: {
+          faiss_installed: false,
+          index_exists: false,
+          meta_exists: false,
+          consistent: false,
+          vector_count: 0,
+          dimension: null,
+          error: "The 'faiss-cpu' package is not installed.",
+        },
+        embeddings: {
+          embedding_model: 'sentence-transformers/all-MiniLM-L6-v2',
+          sentence_transformers_installed: false,
+          ready: false,
+          message: "The 'sentence-transformers' package is not installed.",
+        },
+        documents_total: 0,
+        documents_indexed: 0,
+        documents_extracted_only: 0,
+        documents_ocr_required: 0,
+        chunks_in_db: 0,
+        chunks_indexed_in_db: 0,
+        consistent_with_db: false,
+      })
+      .mockRejectedValueOnce(new Error('Status endpoint timed out'));
+
+    const user = userEvent.setup();
+    renderWithProviders(<DocumentsPage />);
+
+    expect(
+      await screen.findByText(/The 'sentence-transformers' package is not installed\./i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/The 'faiss-cpu' package is not installed\./i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(await screen.findByText('Status endpoint timed out')).toBeInTheDocument();
+  });
+
+  it('labels lexical fallback citations truthfully on ChatbotPage', async () => {
+    vi.mocked(aiApi.sendChatQuestion).mockResolvedValue({
+      answer: 'Wear ANSI hard hats in crane zones [Crane Safety PDF, p.1].',
+      model: 'openai/gpt-oss-120b',
+      grounded_in_documents: true,
+      retrieval_status: 'keyword_fallback',
+      retrieval_warning:
+        'Semantic FAISS embeddings are unavailable on this host; excerpts were matched using MongoDB lexical search.',
+      sources: [
+        {
+          document_id: 'doc-lex-1',
+          document_title: 'Crane Safety PDF',
+          chunk_id: 'doc-lex-1_c0000',
+          chunk_index: 0,
+          page_number: 1,
+          score: 0.72,
+          snippet: 'Workers must wear ANSI hard hats in crane zones.',
+        },
+      ],
+      latency_ms: 410,
+      usage: null,
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<ChatbotPage />);
+    const textarea = await screen.findByPlaceholderText(/Ask about PPE/i);
+    await user.type(textarea, 'What is required in crane zones?');
+    await user.click(screen.getByRole('button', { name: /Send/i }));
+
+    expect(await screen.findByText('Grounded (lexical search)')).toBeInTheDocument();
+    expect(screen.getByText(/Crane Safety PDF · p\. 1/i)).toBeInTheDocument();
+    expect(screen.getByText(/MongoDB lexical search/i)).toBeInTheDocument();
   });
 });

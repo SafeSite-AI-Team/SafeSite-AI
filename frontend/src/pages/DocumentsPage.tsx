@@ -32,6 +32,7 @@ export function DocumentsPage() {
 
   const [items, setItems] = useState<DocumentResponse[]>([]);
   const [kbStatus, setKbStatus] = useState<KnowledgeBaseStatusResponse | null>(null);
+  const [kbError, setKbError] = useState<string | null>(null);
   const [total, setTotal] = useState(0);
   const [pages, setPages] = useState(0);
   const [page, setPage] = useState(1);
@@ -54,6 +55,7 @@ export function DocumentsPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setKbError(null);
     try {
       const [docsRes, kbRes] = await Promise.all([
         documentsApi.listDocuments({
@@ -61,7 +63,10 @@ export function DocumentsPage() {
           page_size: 10,
           status: (statusFilter || undefined) as DocumentStatus | undefined,
         }),
-        documentsApi.getKnowledgeBaseStatus().catch(() => null),
+        documentsApi.getKnowledgeBaseStatus().catch((kbErr: unknown) => {
+          setKbError(extractErrorMessage(kbErr, 'Unable to load knowledge base status.'));
+          return null;
+        }),
       ]);
       setItems(docsRes.items);
       setTotal(docsRes.total);
@@ -348,10 +353,18 @@ export function DocumentsPage() {
                 <div className="kv-value mono" style={{ fontSize: 12 }}>
                   {kbStatus.embeddings.embedding_model} ({kbStatus.embeddings.ready ? 'ready' : 'missing'})
                 </div>
+                {(!kbStatus.embeddings.ready || kbStatus.faiss.error) && (
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                    {[kbStatus.embeddings.ready ? null : kbStatus.embeddings.message, kbStatus.faiss.error]
+                      .filter(Boolean)
+                      .join(' · ')}{' '}
+                    Text chunks remain stored in MongoDB and searchable via lexical fallback.
+                  </div>
+                )}
               </div>
             </div>
           ) : (
-            <Alert tone="warning">Unable to load knowledge base status.</Alert>
+            <Alert tone="warning">{kbError ?? 'Unable to load knowledge base status.'}</Alert>
           )}
         </Card>
       </div>

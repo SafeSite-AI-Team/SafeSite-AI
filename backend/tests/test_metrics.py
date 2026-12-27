@@ -255,10 +255,12 @@ def test_rag_metrics_and_failure_safety() -> None:
     )
     metrics.record_rag_embedding(0.25)
     metrics.set_faiss_vector_count(42)
+    metrics.set_stored_vector_count(427)
     assert _metric_value("safesite_rag_retrieval_requests_total", {"status": "ok"}) == (
         before_ok + 1.0
     )
     assert metrics.METRICS_REGISTRY.get_sample_value("safesite_rag_faiss_vectors", {}) == 42.0
+    assert metrics.METRICS_REGISTRY.get_sample_value("safesite_rag_stored_vectors", {}) == 427.0
 
     # Internal metric failure must never propagate to callers or break HTTP requests.
     with patch.object(metrics.HTTP_REQUESTS_TOTAL, "labels", side_effect=RuntimeError("boom")):
@@ -301,6 +303,14 @@ def test_zero_cost_llm_call_emits_cost_series_and_grafana_files_valid() -> None:
     for panel in dash["panels"]:
         for target in panel["targets"]:
             assert 'job="safesite-ai-backend"' in target["expr"]
+
+    by_id = {p["id"]: p for p in dash["panels"]}
+    assert "increase(" not in by_id[10]["targets"][0]["expr"]
+    assert "safesite_rag_retrieval_requests_total" in by_id[10]["targets"][0]["expr"]
+    assert "Unavailable on Render Free" not in by_id[11]["title"]
+    panel12_exprs = [t["expr"] for t in by_id[12]["targets"]]
+    assert any("safesite_rag_stored_vectors" in e for e in panel12_exprs)
+    assert any("safesite_rag_faiss_vectors" in e for e in panel12_exprs)
 
     alerts = yaml.safe_load(
         (repo_root / "grafana" / "safesite_ai_alerts.yaml").read_text(encoding="utf-8")

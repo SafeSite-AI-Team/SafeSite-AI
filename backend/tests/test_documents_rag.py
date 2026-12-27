@@ -638,12 +638,15 @@ def test_osha_143_chunks_reindex_inplace_and_semantic_search_without_faiss(
     assert not inspect.iscoroutinefunction(documents_router.rebuild_knowledge_base)
     assert not inspect.iscoroutinefunction(documents_router.knowledge_base_status)
 
+    from app.core import metrics
+
     calls = 0
     rebuilt = document_service.rebuild_knowledge_base(fake_db, settings=settings)
     calls += 1
     assert rebuilt.status == "partial"
     assert rebuilt.chunks_reindexed == 16
     assert rebuilt.vector_count == 16
+    assert metrics.METRICS_REGISTRY.get_sample_value("safesite_rag_stored_vectors", {}) == 16.0
 
     while rebuilt.status == "partial" and calls < 20:
         rebuilt = document_service.rebuild_knowledge_base(fake_db, settings=settings)
@@ -654,6 +657,7 @@ def test_osha_143_chunks_reindex_inplace_and_semantic_search_without_faiss(
     assert rebuilt.status == "rebuilt"
     assert rebuilt.vector_count == 143
     assert rebuilt.embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
+    assert metrics.METRICS_REGISTRY.get_sample_value("safesite_rag_stored_vectors", {}) == 143.0
 
     # Calling rebuild again skips already-embedded chunks cleanly.
     noop = document_service.rebuild_knowledge_base(fake_db, settings=settings)
@@ -690,3 +694,10 @@ def test_osha_143_chunks_reindex_inplace_and_semantic_search_without_faiss(
     # Document record was never deleted or duplicated.
     assert fake_db["documents"].count_documents({}) == 1
     assert fake_db["document_chunks"].count_documents({}) == 143
+
+    # Resetting the gauge and calling sync helper restores 143; deleting drops it to 0.
+    metrics.set_stored_vector_count(0)
+    assert document_service.sync_stored_vector_count_metric(fake_db) == 143
+    assert metrics.METRICS_REGISTRY.get_sample_value("safesite_rag_stored_vectors", {}) == 143.0
+    document_service.delete_document(fake_db, document_id=doc_id, settings=settings)
+    assert metrics.METRICS_REGISTRY.get_sample_value("safesite_rag_stored_vectors", {}) == 0.0

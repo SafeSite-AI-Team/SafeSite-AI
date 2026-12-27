@@ -281,7 +281,7 @@
     {
       "id": 10,
       "title": "RAG Retrieval Requests",
-      "description": "RAG retrieval attempts by outcome status. On Render Free (no FAISS/Sentence Transformers), status reports 'unavailable' gracefully.",
+      "description": "Cumulative RAG retrieval attempts by outcome status (semantic_mongodb, ok, keyword_fallback, no_matches, no_indexed_documents, unavailable).",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -289,21 +289,21 @@
       },
       "gridPos": { "h": 8, "w": 6, "x": 6, "y": 24 },
       "fieldConfig": {
-        "defaults": { "unit": "short", "min": 0 },
+        "defaults": { "unit": "short", "min": 0, "noValue": "0" },
         "overrides": []
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (status) (increase(safesite_rag_retrieval_requests_total{job=\"safesite-ai-backend\"}[1h])) or vector(0)",
+          "expr": "sum by (status) (safesite_rag_retrieval_requests_total{job=\"safesite-ai-backend\"})",
           "legendFormat": "{{status}}"
         }
       ]
     },
     {
       "id": 11,
-      "title": "RAG Embedding Performance (Unavailable on Render Free)",
-      "description": "P95 embedding batch latency in seconds. No live data on Render Free because sentence-transformers/PyTorch are excluded to stay within 512 MB RAM; active on full local/paid deployments.",
+      "title": "RAG Embedding Performance",
+      "description": "P95 embedding batch latency in seconds (FastEmbed ONNX on Render Free; Sentence Transformers on full local/paid deployments).",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -311,7 +311,7 @@
       },
       "gridPos": { "h": 8, "w": 6, "x": 12, "y": 24 },
       "fieldConfig": {
-        "defaults": { "unit": "s", "min": 0, "noValue": "Unavailable on Render Free (requires >=2 GB RAM)" },
+        "defaults": { "unit": "s", "min": 0, "noValue": "No recent batches" },
         "overrides": []
       },
       "targets": [
@@ -324,8 +324,8 @@
     },
     {
       "id": 12,
-      "title": "FAISS Indexed Vectors (Unavailable on Render Free)",
-      "description": "Vectors loaded in local FAISS index. Remains 0 on Render Free because faiss-cpu/persistent storage are excluded on the 512 MB free tier; active on full local/paid deployments.",
+      "title": "Vector Store Count",
+      "description": "MongoDB-persisted float32 vectors (active on Render Free) alongside local FAISS index vectors (0 when faiss-cpu is not installed).",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -339,8 +339,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(safesite_rag_faiss_vectors{job=\"safesite-ai-backend\"}) or vector(0)",
-          "legendFormat": "FAISS Vectors"
+          "expr": "sum(safesite_rag_stored_vectors{job=\"safesite-ai-backend\"})",
+          "legendFormat": "MongoDB Stored Vectors"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(safesite_rag_faiss_vectors{job=\"safesite-ai-backend\"})",
+          "legendFormat": "FAISS Index Vectors"
         }
       ]
     }

@@ -156,6 +156,12 @@ RAG_FAISS_VECTORS = Gauge(
     registry=METRICS_REGISTRY,
 )
 
+RAG_STORED_VECTORS = Gauge(
+    "safesite_rag_stored_vectors",
+    "Current number of chunk embedding vectors persisted in MongoDB Atlas.",
+    registry=METRICS_REGISTRY,
+)
+
 
 def normalize_route_label(
     scope: dict[str, Any],
@@ -310,6 +316,14 @@ def set_faiss_vector_count(count: int) -> None:
         RAG_FAISS_VECTORS.set(max(0, int(count)))
     except Exception as exc:
         logger.debug("Failed to update FAISS vector count gauge: %s", type(exc).__name__)
+
+
+def set_stored_vector_count(count: int) -> None:
+    """Update the MongoDB-persisted vector count gauge fail-safely."""
+    try:
+        RAG_STORED_VECTORS.set(max(0, int(count)))
+    except Exception as exc:
+        logger.debug("Failed to update stored vector count gauge: %s", type(exc).__name__)
 
 
 def verify_metrics_bearer_token(authorization_header: str | None, expected_token: str) -> bool:

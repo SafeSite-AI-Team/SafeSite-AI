@@ -35,6 +35,7 @@ from app.services.db_init import (
     ensure_vision_indexes,
     initialize_database,
 )
+from app.services.document_service import sync_stored_vector_count_metric
 from app.workers.manager import worker_manager
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 ensure_auth_indexes(db)
                 ensure_vision_indexes(db)
                 ensure_ai_rag_indexes(db)
+                sync_stored_vector_count_metric(db)
             except PyMongoError as exc:
                 logger.error(
                     "MongoDB schema initialization failed.",

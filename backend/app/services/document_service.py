@@ -26,7 +26,11 @@ from app.core.exceptions import (
     NotFoundError,
     ServiceUnavailableError,
 )
-from app.core.metrics import record_rag_embedding, record_rag_retrieval
+from app.core.metrics import (
+    record_rag_embedding,
+    record_rag_retrieval,
+    set_stored_vector_count,
+)
 from app.models.common import (
     DOCUMENT_CHUNKS_COLLECTION,
     DOCUMENTS_COLLECTION,
@@ -78,6 +82,19 @@ _ALLOWED_DOCUMENT_MIMES = frozenset(
         "application/octet-stream",
     }
 )
+
+
+def sync_stored_vector_count_metric(db: Database[Any]) -> int | None:
+    """Refresh ``safesite_rag_stored_vectors`` from MongoDB fail-safely."""
+    try:
+        count = int(
+            db[DOCUMENT_CHUNKS_COLLECTION].count_documents({"embedding_dim": {"$gt": 0}})
+        )
+    except PyMongoError as exc:
+        logger.debug("Could not refresh stored vector count metric: %s", type(exc).__name__)
+        return None
+    set_stored_vector_count(count)
+    return count
 
 
 def _available_embedding_backend(embedder: EmbeddingProvider | None = None) -> str | None:
@@ -527,6 +544,8 @@ async def upload_and_ingest_document(
                 {"$set": update_fields},
             )
             document_record.update(update_fields)
+            if indexed_chunk_count > 0:
+                sync_stored_vector_count_metric(db)
         except PyMongoError as exc:
             raise ServiceUnavailableError(
                 message="Database error while finalizing document status."
@@ -613,6 +632,8 @@ def delete_document(
         db[DOCUMENTS_COLLECTION].delete_one({"_id": doc["_id"]})
     except PyMongoError as exc:
         raise ServiceUnavailableError(message="Database error while deleting document.") from exc
+
+    sync_stored_vector_count_metric(db)
 
     stored_name = doc.get("stored_filename")
     if stored_name:
@@ -968,6 +989,8 @@ def get_knowledge_base_status(
             message="Database error while checking knowledge base status."
         ) from exc
 
+    set_stored_vector_count(stored_vector_count)
+
     if faiss_info.get("faiss_installed"):
         faiss_info["vector_backend"] = "faiss"
         consistent_with_db = bool(
@@ -1045,6 +1068,7 @@ def _rebuild_mongodb_vectors_resumable(
         ) from exc
 
     if not meta_rows:
+        set_stored_vector_count(0)
         return KnowledgeBaseRebuildResponse(
             documents_processed=len(all_docs),
             chunks_reindexed=0,
@@ -1129,6 +1153,7 @@ def _rebuild_mongodb_vectors_resumable(
                 total_indexed += 1
                 newly_indexed += 1
 
+            set_stored_vector_count(total_indexed)
             del vectors, text_docs, ordered
             gc.collect()
     except (EmbeddingUnavailableError, VectorStoreError, ValueError) as exc:
@@ -1176,6 +1201,7 @@ def _rebuild_mongodb_vectors_resumable(
             message="Database error while updating rebuilt document counts."
         ) from exc
 
+    set_stored_vector_count(total_indexed)
     remaining = max(0, len(meta_rows) - total_indexed)
     result_status = "partial" if remaining > 0 else "rebuilt"
     logger.info(
@@ -1248,6 +1274,7 @@ def rebuild_knowledge_base(
     if not all_chunks:
         if active_store is not None:
             active_store.clear_and_rebuild([], None)
+        set_stored_vector_count(0)
         return KnowledgeBaseRebuildResponse(
             documents_processed=len(all_docs),
             chunks_reindexed=0,
@@ -1324,6 +1351,7 @@ def rebuild_knowledge_base(
             message="Database error while updating rebuilt vector mappings."
         ) from exc
 
+    set_stored_vector_count(sum(counts_by_doc.values()))
     backend_label = "faiss" if active_store is not None else "mongodb_numpy"
     logger.info(
         "Rebuilt knowledge base vector index.",

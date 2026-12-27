@@ -23,6 +23,12 @@ def _matches_value(doc_val: Any, cond: Any) -> bool:
             if isinstance(doc_val, list):
                 return any(item in candidates for item in doc_val)
             return doc_val in candidates
+        if "$gt" in cond:
+            return (
+                isinstance(doc_val, (int, float))
+                and not isinstance(doc_val, bool)
+                and doc_val > cond["$gt"]
+            )
         if "$regex" in cond:
             pattern = cond["$regex"]
             flags = re.IGNORECASE if "i" in cond.get("$options", "") else 0

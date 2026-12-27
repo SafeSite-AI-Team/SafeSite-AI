@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
 import hashlib
 import importlib.util
 import logging
@@ -63,6 +65,9 @@ logger = logging.getLogger(__name__)
 
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
 _EMBED_BATCH_SIZE = 8
+_LOW_RAM_EMBED_BATCH_SIZE = 2
+_REBUILD_MAX_CHUNKS_PER_CALL = 16
+_REBUILD_SLICE_SECONDS = 25.0
 _MAX_LEXICAL_FALLBACK_CHUNKS = 2000
 _MAX_MONGODB_VECTOR_CHUNKS = 5000
 _ALLOWED_DOCUMENT_MIMES = frozenset(
@@ -113,13 +118,19 @@ def _missing_rag_runtime_message(
     )
 
 
-def _embed_in_batches(active_embedder: EmbeddingProvider, texts: list[str]) -> np.ndarray:
+def _embed_in_batches(
+    active_embedder: EmbeddingProvider,
+    texts: list[str],
+    *,
+    batch_size: int = _EMBED_BATCH_SIZE,
+) -> np.ndarray:
     """Embed texts in bounded small batches and record latency metrics fail-safely."""
     if not texts:
         return np.empty((0, 0), dtype=np.float32)
+    step = max(1, int(batch_size))
     batches: list[np.ndarray] = []
-    for start in range(0, len(texts), _EMBED_BATCH_SIZE):
-        batch = texts[start : start + _EMBED_BATCH_SIZE]
+    for start in range(0, len(texts), step):
+        batch = texts[start : start + step]
         t0 = time.perf_counter()
         vecs = active_embedder.embed_texts(batch)
         record_rag_embedding(time.perf_counter() - t0)
@@ -427,7 +438,15 @@ async def upload_and_ingest_document(
             active_embedder = embedder or build_embedder(settings)
             active_store = (vector_store or build_vector_store(settings)) if use_faiss else None
             try:
-                vectors = _embed_in_batches(active_embedder, [c.text for c in chunks])
+                batch_sz = (
+                    _EMBED_BATCH_SIZE if active_store is not None else _LOW_RAM_EMBED_BATCH_SIZE
+                )
+                vectors = await asyncio.to_thread(
+                    _embed_in_batches,
+                    active_embedder,
+                    [c.text for c in chunks],
+                    batch_size=batch_sz,
+                )
                 if vectors.ndim != 2 or vectors.shape[0] != len(chunks) or vectors.shape[1] == 0:
                     raise ValueError("Embedding backend returned invalid vector shape.")
                 dim = int(vectors.shape[1])
@@ -989,6 +1008,195 @@ def get_knowledge_base_status(
     )
 
 
+def _rebuild_mongodb_vectors_resumable(
+    db: Database[Any],
+    *,
+    active_embedder: EmbeddingProvider,
+    all_docs: list[dict[str, Any]],
+    max_chunks_per_call: int = _REBUILD_MAX_CHUNKS_PER_CALL,
+    time_budget_seconds: float = _REBUILD_SLICE_SECONDS,
+) -> KnowledgeBaseRebuildResponse:
+    """Incrementally embed unindexed MongoDB chunks in tiny micro-batches.
+
+    Persists each micro-batch immediately and bounds work per HTTP request so
+    low-memory hosts (Render Free 512 MB / 0.1 vCPU) never hit OOM kills or
+    proxy 502 timeouts, while resuming cleanly across repeated calls.
+    """
+    target_model = active_embedder.model_name
+    try:
+        meta_rows = list(
+            db[DOCUMENT_CHUNKS_COLLECTION]
+            .find(
+                {},
+                {
+                    "chunk_id": 1,
+                    "document_id": 1,
+                    "chunk_index": 1,
+                    "vector_id": 1,
+                    "embedding_dim": 1,
+                    "embedding_model": 1,
+                },
+            )
+            .sort("chunk_index", ASCENDING)
+        )
+    except PyMongoError as exc:
+        raise ServiceUnavailableError(
+            message="Database error while loading chunk metadata for rebuild."
+        ) from exc
+
+    if not meta_rows:
+        return KnowledgeBaseRebuildResponse(
+            documents_processed=len(all_docs),
+            chunks_reindexed=0,
+            vector_count=0,
+            embedding_model=target_model,
+            status="empty",
+        )
+
+    existing_max_vid = 0
+    pending: list[dict[str, Any]] = []
+    indexed_by_doc: dict[str, int] = {}
+    total_by_doc: dict[str, int] = {}
+    total_indexed = 0
+
+    for row in meta_rows:
+        did = str(row["document_id"])
+        total_by_doc[did] = total_by_doc.get(did, 0) + 1
+        vid = row.get("vector_id")
+        if isinstance(vid, int) and vid > existing_max_vid:
+            existing_max_vid = vid
+        has_valid_vec = (
+            isinstance(vid, int)
+            and isinstance(row.get("embedding_dim"), int)
+            and row["embedding_dim"] > 0
+            and row.get("embedding_model") == target_model
+        )
+        if has_valid_vec:
+            indexed_by_doc[did] = indexed_by_doc.get(did, 0) + 1
+            total_indexed += 1
+        else:
+            pending.append(row)
+
+    next_vid = existing_max_vid + 1
+    newly_indexed = 0
+    started = time.perf_counter()
+
+    try:
+        for start in range(0, len(pending), _LOW_RAM_EMBED_BATCH_SIZE):
+            if newly_indexed >= max_chunks_per_call:
+                break
+            if newly_indexed > 0 and (time.perf_counter() - started) >= time_budget_seconds:
+                break
+            batch_meta = pending[start : start + _LOW_RAM_EMBED_BATCH_SIZE]
+            batch_cids = [str(m["chunk_id"]) for m in batch_meta]
+            text_docs = list(
+                db[DOCUMENT_CHUNKS_COLLECTION].find(
+                    {"chunk_id": {"$in": batch_cids}},
+                    {"chunk_id": 1, "document_id": 1, "text": 1},
+                )
+            )
+            by_cid = {str(d["chunk_id"]): d for d in text_docs}
+            ordered = [by_cid[cid] for cid in batch_cids if cid in by_cid]
+            if not ordered:
+                continue
+
+            vectors = _embed_in_batches(
+                active_embedder,
+                [str(d.get("text", "")) for d in ordered],
+                batch_size=_LOW_RAM_EMBED_BATCH_SIZE,
+            )
+            if vectors.ndim != 2 or vectors.shape[0] != len(ordered) or vectors.shape[1] == 0:
+                raise ValueError("Embedding backend returned invalid vector shape.")
+            dim = int(vectors.shape[1])
+
+            for idx, doc_chunk in enumerate(ordered):
+                cid = str(doc_chunk["chunk_id"])
+                did = str(doc_chunk["document_id"])
+                vid = next_vid
+                next_vid += 1
+                db[DOCUMENT_CHUNKS_COLLECTION].update_one(
+                    {"chunk_id": cid},
+                    {
+                        "$set": {
+                            "vector_id": vid,
+                            "embedding_b64": encode_embedding_b64(vectors[idx]),
+                            "embedding_dim": dim,
+                            "embedding_model": target_model,
+                        }
+                    },
+                )
+                indexed_by_doc[did] = indexed_by_doc.get(did, 0) + 1
+                total_indexed += 1
+                newly_indexed += 1
+
+            del vectors, text_docs, ordered
+            gc.collect()
+    except (EmbeddingUnavailableError, VectorStoreError, ValueError) as exc:
+        logger.warning(
+            "Incremental knowledge base rebuild paused on embedding error.",
+            extra={"error_type": type(exc).__name__, "newly_indexed": newly_indexed},
+        )
+        raise ServiceUnavailableError(
+            message="Knowledge base rebuild failed.",
+            detail=str(exc),
+        ) from exc
+    except PyMongoError as exc:
+        raise ServiceUnavailableError(
+            message="Database error while persisting incremental chunk vectors."
+        ) from exc
+
+    now = utc_now()
+    try:
+        for doc in all_docs:
+            did = str(doc["document_id"])
+            if doc.get("status") == DocumentStatus.OCR_REQUIRED.value:
+                continue
+            indexed_n = indexed_by_doc.get(did, 0)
+            expected_n = total_by_doc.get(did, int(doc.get("chunk_count", 0) or 0))
+            doc_complete = expected_n > 0 and indexed_n >= expected_n
+            new_status = (
+                DocumentStatus.INDEXED.value
+                if doc_complete
+                else DocumentStatus.EXTRACTED_ONLY.value
+            )
+            db[DOCUMENTS_COLLECTION].update_one(
+                {"_id": doc["_id"]},
+                {
+                    "$set": {
+                        "status": new_status,
+                        "indexed_chunk_count": indexed_n,
+                        "error_message": None,
+                        "indexed_at": now if doc_complete else None,
+                        "updated_at": now,
+                    }
+                },
+            )
+    except PyMongoError as exc:
+        raise ServiceUnavailableError(
+            message="Database error while updating rebuilt document counts."
+        ) from exc
+
+    remaining = max(0, len(meta_rows) - total_indexed)
+    result_status = "partial" if remaining > 0 else "rebuilt"
+    logger.info(
+        "Completed MongoDB vector rebuild slice.",
+        extra={
+            "vector_backend": "mongodb_numpy",
+            "status": result_status,
+            "newly_indexed": newly_indexed,
+            "total_indexed": total_indexed,
+            "remaining": remaining,
+        },
+    )
+    return KnowledgeBaseRebuildResponse(
+        documents_processed=len(all_docs),
+        chunks_reindexed=newly_indexed,
+        vector_count=total_indexed,
+        embedding_model=target_model,
+        status=result_status,
+    )
+
+
 def rebuild_knowledge_base(
     db: Database[Any],
     *,
@@ -1014,7 +1222,20 @@ def rebuild_knowledge_base(
         )
 
     active_embedder = embedder or build_embedder(settings)
-    active_store = (vector_store or build_vector_store(settings)) if use_faiss else None
+    if not use_faiss:
+        try:
+            all_docs = list(db[DOCUMENTS_COLLECTION].find({}))
+        except PyMongoError as exc:
+            raise ServiceUnavailableError(
+                message="Database error while loading documents for rebuild."
+            ) from exc
+        return _rebuild_mongodb_vectors_resumable(
+            db,
+            active_embedder=active_embedder,
+            all_docs=all_docs,
+        )
+
+    active_store = vector_store or build_vector_store(settings)
 
     try:
         all_docs = list(db[DOCUMENTS_COLLECTION].find({}))

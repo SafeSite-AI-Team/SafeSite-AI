@@ -376,4 +376,66 @@ describe('key page states and integrations', () => {
     await user.click(screen.getByRole('button', { name: /Send/i }));
     expect(await screen.findByText('Grounded (semantic search)')).toBeInTheDocument();
   });
+
+  it('resumes partial rebuild responses until complete on DocumentsPage', async () => {
+    vi.mocked(documentsApi.listDocuments).mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 10,
+      pages: 0,
+    });
+    vi.mocked(documentsApi.getKnowledgeBaseStatus).mockResolvedValue({
+      faiss: {
+        faiss_installed: false,
+        index_exists: false,
+        meta_exists: false,
+        consistent: false,
+        vector_count: 0,
+        dimension: null,
+        vector_backend: 'mongodb_numpy',
+        error: 'faiss-cpu is not installed.',
+      },
+      embeddings: {
+        embedding_model: 'sentence-transformers/all-MiniLM-L6-v2',
+        embedding_backend: 'fastembed_onnx',
+        sentence_transformers_installed: false,
+        fastembed_installed: true,
+        ready: true,
+        message: 'FastEmbed ONNX ready.',
+      },
+      documents_total: 1,
+      documents_indexed: 0,
+      documents_extracted_only: 1,
+      documents_ocr_required: 0,
+      chunks_in_db: 32,
+      chunks_indexed_in_db: 0,
+      consistent_with_db: false,
+    });
+    vi.mocked(documentsApi.rebuildKnowledgeBase)
+      .mockResolvedValueOnce({
+        documents_processed: 1,
+        chunks_reindexed: 16,
+        vector_count: 16,
+        embedding_model: 'sentence-transformers/all-MiniLM-L6-v2',
+        status: 'partial',
+      })
+      .mockResolvedValueOnce({
+        documents_processed: 1,
+        chunks_reindexed: 16,
+        vector_count: 32,
+        embedding_model: 'sentence-transformers/all-MiniLM-L6-v2',
+        status: 'rebuilt',
+      });
+
+    const user = userEvent.setup();
+    renderWithProviders(<DocumentsPage />);
+    const rebuildBtn = await screen.findByRole('button', { name: /Rebuild FAISS Index/i });
+    await user.click(rebuildBtn);
+
+    expect(
+      await screen.findByText(/Index rebuilt: 32 vector\(s\) ready \(32 newly indexed\)\./i),
+    ).toBeInTheDocument();
+    expect(documentsApi.rebuildKnowledgeBase).toHaveBeenCalledTimes(2);
+  });
 });

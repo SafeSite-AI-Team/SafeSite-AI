@@ -166,7 +166,7 @@ class FastEmbedEmbedder:
         *,
         cache_dir: Path | None = None,
         threads: int = 1,
-        batch_size: int = 8,
+        batch_size: int = 2,
     ) -> None:
         self._model_name = model_name.strip() or "sentence-transformers/all-MiniLM-L6-v2"
         self._cache_dir = str(cache_dir) if cache_dir is not None else None
@@ -247,7 +247,7 @@ def get_fastembed_singleton(settings: Settings) -> FastEmbedEmbedder:
                 model_name=model_name,
                 cache_dir=cache_dir,
                 threads=1,
-                batch_size=8,
+                batch_size=2,
             )
             _FASTEMBED_SINGLETONS[key] = instance
         return instance

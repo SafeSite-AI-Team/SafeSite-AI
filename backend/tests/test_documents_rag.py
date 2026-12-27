@@ -630,12 +630,36 @@ def test_osha_143_chunks_reindex_inplace_and_semantic_search_without_faiss(
         },
     )
 
-    # Re-index existing 143 chunks in place without deleting or re-uploading OSHA3886.pdf.
+    # Re-index existing 143 chunks in resumable low-RAM slices without re-uploading OSHA3886.pdf.
+    import inspect
+
+    from app.api.v1 import documents as documents_router
+
+    assert not inspect.iscoroutinefunction(documents_router.rebuild_knowledge_base)
+    assert not inspect.iscoroutinefunction(documents_router.knowledge_base_status)
+
+    calls = 0
     rebuilt = document_service.rebuild_knowledge_base(fake_db, settings=settings)
+    calls += 1
+    assert rebuilt.status == "partial"
+    assert rebuilt.chunks_reindexed == 16
+    assert rebuilt.vector_count == 16
+
+    while rebuilt.status == "partial" and calls < 20:
+        rebuilt = document_service.rebuild_knowledge_base(fake_db, settings=settings)
+        calls += 1
+        assert rebuilt.chunks_reindexed <= 16
+
+    assert calls == 9  # ceil(143 / 16) == 9 bounded slices
     assert rebuilt.status == "rebuilt"
-    assert rebuilt.chunks_reindexed == 143
     assert rebuilt.vector_count == 143
     assert rebuilt.embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
+
+    # Calling rebuild again skips already-embedded chunks cleanly.
+    noop = document_service.rebuild_knowledge_base(fake_db, settings=settings)
+    assert noop.status == "rebuilt"
+    assert noop.chunks_reindexed == 0
+    assert noop.vector_count == 143
 
     kb = document_service.get_knowledge_base_status(fake_db, settings=settings)
     assert kb.documents_total == 1

@@ -114,11 +114,30 @@ export function DocumentsPage() {
   const handleRebuild = async () => {
     setRebuilding(true);
     try {
-      const res = await documentsApi.rebuildKnowledgeBase();
-      toast.push(`Index rebuilt: ${res.chunks_reindexed} chunk(s) indexed.`, 'success');
+      let totalNew = 0;
+      let lastRes = await documentsApi.rebuildKnowledgeBase();
+      totalNew += lastRes.chunks_reindexed;
+      let guard = 0;
+      while (lastRes.status === 'partial' && lastRes.chunks_reindexed > 0 && guard < 40) {
+        guard += 1;
+        lastRes = await documentsApi.rebuildKnowledgeBase();
+        totalNew += lastRes.chunks_reindexed;
+      }
+      if (lastRes.status === 'partial') {
+        toast.push(
+          `Index partially rebuilt (${lastRes.vector_count} vectors stored so far). Click Rebuild again to continue.`,
+          'info',
+        );
+      } else {
+        toast.push(
+          `Index rebuilt: ${lastRes.vector_count} vector(s) ready (${totalNew} newly indexed).`,
+          'success',
+        );
+      }
       void loadData();
     } catch (err) {
       toast.push(extractErrorMessage(err, 'Knowledge base rebuild failed.'), 'error');
+      void loadData();
     } finally {
       setRebuilding(false);
     }

@@ -30,7 +30,7 @@ router = APIRouter(prefix="/documents", tags=["Safety Documents & RAG"])
     response_model=KnowledgeBaseStatusResponse,
     summary="Inspect FAISS index and embedding runtime status",
 )
-async def knowledge_base_status(
+def knowledge_base_status(
     _: dict[str, Any] = Depends(require_supervisor_or_admin),
     settings: Settings = Depends(get_settings),
     db: Database[Any] = Depends(get_database),
@@ -48,7 +48,7 @@ async def knowledge_base_status(
     response_model=KnowledgeBaseRebuildResponse,
     summary="Rebuild the FAISS vector index from MongoDB chunks (Admin only)",
 )
-async def rebuild_knowledge_base(
+def rebuild_knowledge_base(
     _: dict[str, Any] = Depends(require_admin),
     settings: Settings = Depends(get_settings),
     db: Database[Any] = Depends(get_database),

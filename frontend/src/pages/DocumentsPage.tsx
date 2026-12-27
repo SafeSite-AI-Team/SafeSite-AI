@@ -330,7 +330,11 @@ export function DocumentsPage() {
                 </div>
               </div>
               <div className="kv-item">
-                <div className="kv-label">FAISS Vectors</div>
+                <div className="kv-label">
+                  {kbStatus.faiss.vector_backend === 'mongodb_numpy'
+                    ? 'Stored Vectors (MongoDB)'
+                    : 'FAISS Vectors'}
+                </div>
                 <div className="kv-value">
                   {kbStatus.faiss.vector_count}
                   {kbStatus.faiss.dimension ? ` (${kbStatus.faiss.dimension}d)` : ''}
@@ -358,7 +362,9 @@ export function DocumentsPage() {
                     {[kbStatus.embeddings.ready ? null : kbStatus.embeddings.message, kbStatus.faiss.error]
                       .filter(Boolean)
                       .join(' · ')}{' '}
-                    Text chunks remain stored in MongoDB and searchable via lexical fallback.
+                    {kbStatus.embeddings.ready
+                      ? 'Vectors persist in MongoDB Atlas across restarts.'
+                      : 'Text chunks remain stored in MongoDB and searchable via lexical fallback.'}
                   </div>
                 )}
               </div>

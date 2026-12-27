@@ -45,7 +45,16 @@ def test_requirements_free_excludes_heavy_ml_and_preserves_groq() -> None:
             pkg == forbidden or pkg.startswith(f"{forbidden}-") for pkg in pkg_names
         ), f"{forbidden} must stay excluded from free tier"
 
-    for required in ("fastapi", "uvicorn", "pymongo", "pwdlib", "pyjwt", "cryptography", "groq"):
+    for required in (
+        "fastapi",
+        "uvicorn",
+        "pymongo",
+        "pwdlib",
+        "pyjwt",
+        "cryptography",
+        "groq",
+        "fastembed",
+    ):
         assert required in pkg_names, f"{required} is required for free tier"
 
 

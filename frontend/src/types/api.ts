@@ -458,11 +458,14 @@ export interface KnowledgeBaseStatusResponse {
     consistent: boolean;
     vector_count: number;
     dimension: number | null;
+    vector_backend?: string;
     error: string | null;
   };
   embeddings: {
     embedding_model: string;
+    embedding_backend?: string;
     sentence_transformers_installed: boolean;
+    fastembed_installed?: boolean;
     ready: boolean;
     message: string;
   };

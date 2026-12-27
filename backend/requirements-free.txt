@@ -34,3 +34,6 @@ groq>=0.13.0,<2.0.0
 pypdf>=5.1.0,<7.0.0
 python-docx>=1.1.2,<2.0.0
 langchain-text-splitters>=0.3.2,<2.0.0
+# Lightweight ONNX Runtime semantic embeddings (all-MiniLM-L6-v2, NO PyTorch/CUDA).
+# Vectors persist in MongoDB Atlas so semantic RAG survives Render Free idle sleeps.
+fastembed>=0.4.0,<1.0.0

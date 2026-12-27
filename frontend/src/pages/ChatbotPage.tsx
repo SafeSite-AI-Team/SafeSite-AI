@@ -165,7 +165,9 @@ export function ChatbotPage() {
                         {msg.grounded
                           ? msg.retrievalStatus === 'keyword_fallback'
                             ? 'Grounded (lexical search)'
-                            : 'Grounded in manuals'
+                            : msg.retrievalStatus === 'semantic_mongodb'
+                              ? 'Grounded (semantic search)'
+                              : 'Grounded in manuals'
                           : `Retrieval: ${msg.retrievalStatus}`}
                       </Badge>
                       <Badge tone="navy">{msg.model}</Badge>
@@ -280,7 +282,9 @@ export function ChatbotPage() {
                 <div className="kv-label">Embeddings Runtime</div>
                 <div className="kv-value" style={{ fontSize: 12.5 }}>
                   {kbStatus?.embeddings.ready
-                    ? 'Ready (all-MiniLM-L6-v2)'
+                    ? kbStatus.embeddings.embedding_backend === 'fastembed_onnx'
+                      ? 'Ready (FastEmbed ONNX)'
+                      : 'Ready (all-MiniLM-L6-v2)'
                     : 'Not installed (lexical DB search active)'}
                 </div>
               </div>

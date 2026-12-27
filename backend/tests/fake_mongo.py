@@ -85,7 +85,10 @@ class FakeCursor:
 
     def sort(self, field: str, direction: int = 1) -> FakeCursor:
         reverse = direction == DESCENDING
-        self._docs.sort(key=lambda d: d.get(field) or "", reverse=reverse)
+        non_null = [d for d in self._docs if d.get(field) is not None]
+        nulls = [d for d in self._docs if d.get(field) is None]
+        non_null.sort(key=lambda d: d[field], reverse=reverse)
+        self._docs = (non_null + nulls) if reverse else (nulls + non_null)
         return self
 
     def skip(self, count: int) -> FakeCursor:

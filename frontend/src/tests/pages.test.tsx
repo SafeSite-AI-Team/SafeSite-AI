@@ -316,4 +316,64 @@ describe('key page states and integrations', () => {
     expect(screen.getByText(/Crane Safety PDF · p\. 1/i)).toBeInTheDocument();
     expect(screen.getByText(/MongoDB lexical search/i)).toBeInTheDocument();
   });
+
+  it('shows semantic_mongodb badge and Stored Vectors (MongoDB) status honestly', async () => {
+    vi.mocked(documentsApi.getKnowledgeBaseStatus).mockResolvedValue({
+      faiss: {
+        faiss_installed: false,
+        index_exists: false,
+        meta_exists: false,
+        consistent: true,
+        vector_count: 143,
+        dimension: 384,
+        vector_backend: 'mongodb_numpy',
+        error:
+          'faiss-cpu is not installed; using MongoDB-persisted float32 vectors (exact cosine similarity).',
+      },
+      embeddings: {
+        embedding_model: 'sentence-transformers/all-MiniLM-L6-v2',
+        embedding_backend: 'fastembed_onnx',
+        sentence_transformers_installed: false,
+        fastembed_installed: true,
+        ready: true,
+        message: 'FastEmbed ONNX runtime installed (no PyTorch).',
+      },
+      documents_total: 1,
+      documents_indexed: 1,
+      documents_extracted_only: 0,
+      documents_ocr_required: 0,
+      chunks_in_db: 143,
+      chunks_indexed_in_db: 143,
+      consistent_with_db: true,
+    });
+    vi.mocked(documentsApi.listDocuments).mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 10,
+      pages: 0,
+    });
+    vi.mocked(aiApi.sendChatQuestion).mockResolvedValue({
+      answer: 'Use guardrails or personal fall arrest systems [OSHA3886.pdf, p.6].',
+      model: 'openai/gpt-oss-120b',
+      grounded_in_documents: true,
+      retrieval_status: 'semantic_mongodb',
+      retrieval_warning: null,
+      sources: [],
+      latency_ms: 380,
+      usage: null,
+    });
+
+    const user = userEvent.setup();
+    renderWithProviders(<DocumentsPage />);
+    expect(await screen.findByText('Stored Vectors (MongoDB)')).toBeInTheDocument();
+    expect(screen.getByText('143 (384d)')).toBeInTheDocument();
+    expect(screen.getByText('Consistent')).toBeInTheDocument();
+
+    renderWithProviders(<ChatbotPage />);
+    const textarea = await screen.findByPlaceholderText(/Ask about PPE/i);
+    await user.type(textarea, 'OSHA fall protection?');
+    await user.click(screen.getByRole('button', { name: /Send/i }));
+    expect(await screen.findByText('Grounded (semantic search)')).toBeInTheDocument();
+  });
 });

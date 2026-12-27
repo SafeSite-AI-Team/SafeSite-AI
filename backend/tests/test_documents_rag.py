@@ -203,14 +203,7 @@ async def test_upload_and_rebuild_fail_fast_without_spawning_worker_when_rag_mis
     )
     user = {"_id": ObjectId(), "role": UserRole.ADMIN.value}
 
-    monkeypatch.setattr(
-        document_service,
-        "_missing_rag_runtime_message",
-        lambda **_: (
-            "Vector indexing unavailable because sentence-transformers, faiss-cpu "
-            "are not installed in this deployment runtime."
-        ),
-    )
+    monkeypatch.setattr(document_service, "_available_embedding_backend", lambda *_: None)
     build_embedder_mock = MagicMock(side_effect=AssertionError("Must not spawn worker!"))
     monkeypatch.setattr(document_service, "build_embedder", build_embedder_mock)
 
@@ -375,11 +368,7 @@ async def test_pdf_lexical_fallback_rag_rbac_and_delete_when_faiss_missing(
     admin = {"_id": ObjectId(), "role": UserRole.ADMIN.value}
     supervisor = {"_id": ObjectId(), "role": UserRole.SUPERVISOR.value}
 
-    monkeypatch.setattr(
-        document_service,
-        "_missing_rag_runtime_message",
-        lambda **_: "sentence-transformers and faiss-cpu unavailable.",
-    )
+    monkeypatch.setattr(document_service, "_available_embedding_backend", lambda *_: None)
 
     pub_pdf = _build_selectable_text_pdf_bytes(
         "Workers must wear ANSI hard hats and high visibility reflective vests in crane zones."
@@ -472,3 +461,208 @@ async def test_pdf_lexical_fallback_rag_rbac_and_delete_when_faiss_missing(
     )
     assert empty_sources == []
     assert empty_status == "no_indexed_documents"
+
+
+def test_embedding_b64_roundtrip_and_mongodb_cosine_matches_faiss(tmp_path: Path) -> None:
+    from app.rag.embeddings import decode_embedding_b64, encode_embedding_b64
+    from app.rag.vector_store import cosine_search_stored_vectors
+
+    raw_vecs = np.array(
+        [
+            [1.0, 0.2, 0.0, 0.0],
+            [0.1, 0.9, 0.1, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    encoded = encode_embedding_b64(raw_vecs[0])
+    decoded = decode_embedding_b64(encoded, expected_dim=4)
+    assert decoded is not None
+    assert np.allclose(decoded, raw_vecs[0], atol=1e-6)
+    assert decode_embedding_b64("not-valid-base64!!!", expected_dim=4) is None
+    assert decode_embedding_b64(encoded, expected_dim=8) is None
+
+    store = FAISSVectorStore(index_path=tmp_path / "faiss" / "index.faiss")
+    store.add_chunks(chunk_ids=["c0", "c1", "c2"], document_id="d1", embeddings=raw_vecs)
+    query = np.array([[0.95, 0.25, 0.0, 0.0]], dtype=np.float32)
+    faiss_hits = store.search(query, top_k=2, min_score=0.2)
+
+    chunk_docs = [
+        {
+            "chunk_id": f"c{i}",
+            "document_id": "d1",
+            "vector_id": i + 1,
+            "embedding_b64": encode_embedding_b64(raw_vecs[i]),
+        }
+        for i in range(3)
+    ]
+    mongo_hits = cosine_search_stored_vectors(chunk_docs, query, top_k=2, min_score=0.2)
+    assert [h.chunk_id for h in mongo_hits] == [h.chunk_id for h in faiss_hits]
+    for mh, fh in zip(mongo_hits, faiss_hits, strict=True):
+        assert mh.score == pytest.approx(fh.score, abs=1e-4)
+
+
+def test_osha_143_chunks_reindex_inplace_and_semantic_search_without_faiss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulate Render Free (fastembed ONNX, no faiss-cpu, no PyTorch) with OSHA3886.pdf."""
+    from datetime import UTC, datetime
+
+    from bson import ObjectId
+
+    from app.core.config import Settings
+    from app.models.enums import DocumentAccessScope, DocumentStatus, UserRole
+    from app.rag.embeddings import normalize_vectors
+    from app.services import document_service
+    from tests.fake_mongo import FakeDatabase
+
+    class _StubFastEmbed:
+        model_name = "sentence-transformers/all-MiniLM-L6-v2"
+
+        def embed_texts(self, texts: list[str]) -> np.ndarray:
+            rows = []
+            for text in texts:
+                low = text.lower()
+                vec = np.zeros(384, dtype=np.float32)
+                vec[0] = 1.0 if ("fall" in low or "harness" in low or "guardrail" in low) else 0.02
+                vec[1] = 1.0 if ("trench" in low or "excavat" in low or "cave" in low) else 0.02
+                vec[2] = 1.0 if ("scaffold" in low or "ladder" in low) else 0.02
+                vec[3] = 0.05
+                rows.append(vec)
+            return normalize_vectors(np.vstack(rows))
+
+    fake_db = FakeDatabase()
+    settings = Settings(
+        _env_file=None,
+        storage_dir=tmp_path / "storage",
+        upload_dir=tmp_path / "storage" / "uploads",
+        evidence_dir=tmp_path / "storage" / "evidence",
+        reports_dir=tmp_path / "storage" / "reports",
+        documents_dir=tmp_path / "storage" / "documents",
+        faiss_dir=tmp_path / "storage" / "faiss",
+        faiss_index_path=tmp_path / "storage" / "faiss" / "index.faiss",
+        rag_min_score=0.3,
+    )
+    admin = {"_id": ObjectId(), "role": UserRole.ADMIN.value}
+    supervisor = {"_id": ObjectId(), "role": UserRole.SUPERVISOR.value}
+    now = datetime(2026, 12, 27, 4, 0, tzinfo=UTC)
+
+    # Seed pre-existing OSHA3886.pdf document with 143 EXTRACTED_ONLY chunks (no re-upload).
+    doc_id = "doc_osha3886"
+    fake_db["documents"].insert_one(
+        {
+            "document_id": doc_id,
+            "title": "OSHA3886.pdf",
+            "original_filename": "OSHA3886.pdf",
+            "content_type": "application/pdf",
+            "file_extension": ".pdf",
+            "size_bytes": 500_000,
+            "sha256": "a" * 64,
+            "access_scope": DocumentAccessScope.ALL_AUTHENTICATED.value,
+            "status": DocumentStatus.EXTRACTED_ONLY.value,
+            "page_count": 48,
+            "char_count": 85_000,
+            "chunk_count": 143,
+            "indexed_chunk_count": 0,
+            "truncated": False,
+            "warnings": [],
+            "error_message": None,
+            "uploaded_by": str(admin["_id"]),
+            "created_at": now,
+            "updated_at": now,
+            "indexed_at": None,
+        }
+    )
+    for i in range(143):
+        if i == 17:
+            text = "OSHA fall protection requires guardrails, safety nets, or personal harness."
+        elif i == 64:
+            text = "Prevent trench cave-ins with shoring, shielding, or sloping in excavations."
+        elif i == 99:
+            text = "Inspect scaffold platforms and ladder tie-offs before every shift."
+        else:
+            text = f"General OSHA construction safety overview section {i}."
+        fake_db["document_chunks"].insert_one(
+            {
+                "chunk_id": f"{doc_id}_c{i:04d}",
+                "document_id": doc_id,
+                "document_title": "OSHA3886.pdf",
+                "chunk_index": i,
+                "page_number": (i // 3) + 1,
+                "text": text,
+                "char_count": len(text),
+                "vector_id": None,
+                "created_at": now,
+            }
+        )
+
+    monkeypatch.setattr(
+        document_service,
+        "_available_embedding_backend",
+        lambda *_: "fastembed_onnx",
+    )
+    monkeypatch.setattr(document_service, "_is_faiss_available", lambda *_: False)
+    monkeypatch.setattr(document_service, "build_embedder", lambda *_: _StubFastEmbed())
+    monkeypatch.setattr(
+        document_service,
+        "inspect_embedding_status",
+        lambda *_, **__: {
+            "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+            "embedding_backend": "fastembed_onnx",
+            "sentence_transformers_installed": False,
+            "fastembed_installed": True,
+            "ready": True,
+            "message": "FastEmbed ONNX runtime installed (no PyTorch).",
+        },
+    )
+    monkeypatch.setattr(
+        FAISSVectorStore,
+        "status",
+        lambda self: {
+            "faiss_installed": False,
+            "index_exists": False,
+            "meta_exists": False,
+            "consistent": False,
+            "vector_count": 0,
+            "dimension": None,
+            "error": "The 'faiss-cpu' package is not installed.",
+        },
+    )
+
+    # Re-index existing 143 chunks in place without deleting or re-uploading OSHA3886.pdf.
+    rebuilt = document_service.rebuild_knowledge_base(fake_db, settings=settings)
+    assert rebuilt.status == "rebuilt"
+    assert rebuilt.chunks_reindexed == 143
+    assert rebuilt.vector_count == 143
+    assert rebuilt.embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
+
+    kb = document_service.get_knowledge_base_status(fake_db, settings=settings)
+    assert kb.documents_total == 1
+    assert kb.documents_indexed == 1
+    assert kb.documents_extracted_only == 0
+    assert kb.chunks_in_db == 143
+    assert kb.chunks_indexed_in_db == 143
+    assert kb.faiss["vector_backend"] == "mongodb_numpy"
+    assert kb.faiss["faiss_installed"] is False
+    assert kb.faiss["vector_count"] == 143
+    assert kb.faiss["dimension"] == 384
+    assert kb.consistent_with_db is True
+
+    # Semantic retrieval finds exact OSHA fall-protection chunk (chunk 17).
+    sources, status, warning = document_service.retrieve_relevant_chunks(
+        fake_db,
+        query_text="When are guardrails or a harness required for fall hazards?",
+        current_user=supervisor,
+        settings=settings,
+        top_k=3,
+    )
+    assert status == "semantic_mongodb"
+    assert warning is None
+    assert sources[0].chunk_id == f"{doc_id}_c0017"
+    assert sources[0].page_number == (17 // 3) + 1
+    assert sources[0].score > 0.9
+
+    # Document record was never deleted or duplicated.
+    assert fake_db["documents"].count_documents({}) == 1
+    assert fake_db["document_chunks"].count_documents({}) == 143

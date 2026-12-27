@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from fastapi import UploadFile
 from pymongo import ASCENDING, DESCENDING
 from pymongo.database import Database
@@ -23,7 +24,7 @@ from app.core.exceptions import (
     NotFoundError,
     ServiceUnavailableError,
 )
-from app.core.metrics import record_rag_retrieval
+from app.core.metrics import record_rag_embedding, record_rag_retrieval
 from app.models.common import (
     DOCUMENT_CHUNKS_COLLECTION,
     DOCUMENTS_COLLECTION,
@@ -36,10 +37,16 @@ from app.rag.embeddings import (
     EmbeddingProvider,
     EmbeddingUnavailableError,
     WorkerEmbeddingProvider,
+    encode_embedding_b64,
+    get_fastembed_singleton,
     inspect_embedding_status,
 )
 from app.rag.keyword_search import rank_chunks_bm25
-from app.rag.vector_store import FAISSVectorStore, VectorStoreError
+from app.rag.vector_store import (
+    FAISSVectorStore,
+    VectorStoreError,
+    cosine_search_stored_vectors,
+)
 from app.schemas.ai import SourceReference
 from app.schemas.common import PaginatedResponse
 from app.schemas.document import (
@@ -55,7 +62,9 @@ from app.workers.manager import worker_manager
 logger = logging.getLogger(__name__)
 
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
+_EMBED_BATCH_SIZE = 8
 _MAX_LEXICAL_FALLBACK_CHUNKS = 2000
+_MAX_MONGODB_VECTOR_CHUNKS = 5000
 _ALLOWED_DOCUMENT_MIMES = frozenset(
     {
         "application/pdf",
@@ -66,16 +75,34 @@ _ALLOWED_DOCUMENT_MIMES = frozenset(
 )
 
 
+def _available_embedding_backend(embedder: EmbeddingProvider | None = None) -> str | None:
+    """Detect active embedding runtime without importing Torch or spawning a worker."""
+    if embedder is not None:
+        return "injected"
+    if importlib.util.find_spec("sentence_transformers") is not None:
+        return "sentence_transformers"
+    if importlib.util.find_spec("fastembed") is not None:
+        return "fastembed_onnx"
+    return None
+
+
+def _is_faiss_available(vector_store: FAISSVectorStore | None = None) -> bool:
+    """Return True when an injected vector store or ``faiss-cpu`` package is usable."""
+    if vector_store is not None:
+        return True
+    return importlib.util.find_spec("faiss") is not None
+
+
 def _missing_rag_runtime_message(
     *,
     need_embedder: bool = True,
     need_faiss: bool = True,
 ) -> str | None:
-    """Detect missing optional RAG packages without importing Torch or spawning a worker."""
+    """Report missing optional RAG packages without importing Torch or spawning a worker."""
     missing: list[str] = []
-    if need_embedder and importlib.util.find_spec("sentence_transformers") is None:
-        missing.append("sentence-transformers")
-    if need_faiss and importlib.util.find_spec("faiss") is None:
+    if need_embedder and _available_embedding_backend() is None:
+        missing.append("sentence-transformers/fastembed")
+    if need_faiss and not _is_faiss_available():
         missing.append("faiss-cpu")
     if not missing:
         return None
@@ -84,6 +111,20 @@ def _missing_rag_runtime_message(
         f"Vector indexing unavailable because {pkgs} "
         f"{'is' if len(missing) == 1 else 'are'} not installed in this deployment runtime."
     )
+
+
+def _embed_in_batches(active_embedder: EmbeddingProvider, texts: list[str]) -> np.ndarray:
+    """Embed texts in bounded small batches and record latency metrics fail-safely."""
+    if not texts:
+        return np.empty((0, 0), dtype=np.float32)
+    batches: list[np.ndarray] = []
+    for start in range(0, len(texts), _EMBED_BATCH_SIZE):
+        batch = texts[start : start + _EMBED_BATCH_SIZE]
+        t0 = time.perf_counter()
+        vecs = active_embedder.embed_texts(batch)
+        record_rag_embedding(time.perf_counter() - t0)
+        batches.append(np.asarray(vecs, dtype=np.float32))
+    return np.vstack(batches)
 
 
 def build_vector_store(settings: Settings) -> FAISSVectorStore:
@@ -95,8 +136,10 @@ def build_vector_store(settings: Settings) -> FAISSVectorStore:
 
 
 def build_embedder(settings: Settings) -> EmbeddingProvider:
-    """Create an isolated-worker embedding provider (never imports Torch in FastAPI)."""
-    return WorkerEmbeddingProvider(worker_manager.get_embedding_client(settings))
+    """Select isolated PyTorch worker when installed, else lightweight FastEmbed ONNX."""
+    if importlib.util.find_spec("sentence_transformers") is not None:
+        return WorkerEmbeddingProvider(worker_manager.get_embedding_client(settings))
+    return get_fastembed_singleton(settings)
 
 
 def resolve_safe_document_path(documents_dir: Path, stored_filename: str) -> Path:
@@ -360,11 +403,15 @@ async def upload_and_ingest_document(
             message="Database error while storing document metadata."
         ) from exc
 
-    # Index embeddings into FAISS only if runtime and index are available.
+    # Index embeddings into FAISS (when installed) and ALWAYS persist vectors in MongoDB
+    # so semantic RAG survives ephemeral container restarts (e.g. Render Free sleeps).
     if chunks:
-        missing_msg = _missing_rag_runtime_message(
-            need_embedder=embedder is None,
-            need_faiss=vector_store is None,
+        embed_backend = _available_embedding_backend(embedder)
+        use_faiss = _is_faiss_available(vector_store)
+        missing_msg = (
+            _missing_rag_runtime_message(need_embedder=True, need_faiss=False)
+            if embed_backend is None
+            else None
         )
         added_to_faiss = False
         active_store: FAISSVectorStore | None = None
@@ -373,24 +420,48 @@ async def upload_and_ingest_document(
             error_message = missing_msg
             warnings.append(f"Document text extracted but not vector-indexed: {missing_msg}")
             logger.warning(
-                "Skipping vector indexing; optional RAG packages unavailable.",
+                "Skipping vector indexing; no embedding backend available.",
                 extra={"document_id": document_id, "reason": missing_msg},
             )
         else:
             active_embedder = embedder or build_embedder(settings)
-            active_store = vector_store or build_vector_store(settings)
+            active_store = (vector_store or build_vector_store(settings)) if use_faiss else None
             try:
-                vectors = active_embedder.embed_texts([c.text for c in chunks])
-                mapping = active_store.add_chunks(
-                    chunk_ids=[c.chunk_id for c in chunks],
-                    document_id=document_id,
-                    embeddings=vectors,
-                )
-                added_to_faiss = True
-                for chunk_id, vector_id in mapping.items():
+                vectors = _embed_in_batches(active_embedder, [c.text for c in chunks])
+                if vectors.ndim != 2 or vectors.shape[0] != len(chunks) or vectors.shape[1] == 0:
+                    raise ValueError("Embedding backend returned invalid vector shape.")
+                dim = int(vectors.shape[1])
+
+                if active_store is not None:
+                    mapping = active_store.add_chunks(
+                        chunk_ids=[c.chunk_id for c in chunks],
+                        document_id=document_id,
+                        embeddings=vectors,
+                    )
+                    added_to_faiss = True
+                else:
+                    # Deterministic monotonic integer IDs stored alongside embedding_b64 in MongoDB.
+                    existing_max = 0
+                    for d in db[DOCUMENT_CHUNKS_COLLECTION].find({}, {"vector_id": 1}):
+                        v = d.get("vector_id")
+                        if isinstance(v, int) and v > existing_max:
+                            existing_max = v
+                    mapping = {
+                        c.chunk_id: existing_max + idx + 1 for idx, c in enumerate(chunks)
+                    }
+
+                for idx, chunk in enumerate(chunks):
+                    vid = mapping.get(chunk.chunk_id)
                     db[DOCUMENT_CHUNKS_COLLECTION].update_one(
-                        {"chunk_id": chunk_id},
-                        {"$set": {"vector_id": vector_id}},
+                        {"chunk_id": chunk.chunk_id},
+                        {
+                            "$set": {
+                                "vector_id": vid,
+                                "embedding_b64": encode_embedding_b64(vectors[idx]),
+                                "embedding_dim": dim,
+                                "embedding_model": active_embedder.model_name,
+                            }
+                        },
                     )
                 indexed_chunk_count = len(mapping)
                 status = DocumentStatus.INDEXED
@@ -644,36 +715,123 @@ def retrieve_relevant_chunks(
     """
     started = time.perf_counter()
     k = top_k if top_k is not None else settings.rag_top_k
-    missing_msg = _missing_rag_runtime_message(
-        need_embedder=embedder is None,
-        need_faiss=vector_store is None,
-    )
-    if missing_msg is not None:
+    embed_backend = _available_embedding_backend(embedder)
+    use_faiss = _is_faiss_available(vector_store)
+
+    if embed_backend is None:
+        reason = _missing_rag_runtime_message(need_embedder=True, need_faiss=False) or ""
         return _retrieve_via_lexical_fallback(
             db,
             query_text=query_text,
             current_user=current_user,
             top_k=k,
             started=started,
-            reason_message=missing_msg,
+            reason_message=reason,
         )
 
     allowed_doc_ids = _allowed_document_ids_for_user(db, current_user)
     if not allowed_doc_ids:
-        record_rag_retrieval(
-            status="no_indexed_documents",
-            duration_seconds=time.perf_counter() - started,
-            source_count=0,
-        )
-        return (
-            [],
-            "no_indexed_documents",
-            "No indexed safety documents are available for your account.",
+        # No INDEXED docs yet (e.g. EXTRACTED_ONLY PDF uploaded before rebuild); search lexically.
+        return _retrieve_via_lexical_fallback(
+            db,
+            query_text=query_text,
+            current_user=current_user,
+            top_k=k,
+            started=started,
+            reason_message="No vector-indexed documents available yet.",
         )
 
     active_embedder = embedder or build_embedder(settings)
-    active_store = vector_store or build_vector_store(settings)
     threshold = min_score if min_score is not None else settings.rag_min_score
+
+    if not use_faiss:
+        try:
+            chunk_docs = list(
+                db[DOCUMENT_CHUNKS_COLLECTION]
+                .find(
+                    {"document_id": {"$in": list(allowed_doc_ids)}},
+                    {
+                        "document_id": 1,
+                        "document_title": 1,
+                        "chunk_id": 1,
+                        "chunk_index": 1,
+                        "page_number": 1,
+                        "text": 1,
+                        "vector_id": 1,
+                        "embedding_b64": 1,
+                    },
+                )
+                .limit(_MAX_MONGODB_VECTOR_CHUNKS)
+            )
+            query_vec = active_embedder.embed_texts([query_text])
+            hits = cosine_search_stored_vectors(
+                chunk_docs,
+                query_vec,
+                top_k=k,
+                min_score=threshold,
+            )
+        except (EmbeddingUnavailableError, VectorStoreError, ValueError) as exc:
+            logger.warning(
+                "MongoDB semantic search failed; falling back to lexical search.",
+                extra={"error_type": type(exc).__name__},
+            )
+            return _retrieve_via_lexical_fallback(
+                db,
+                query_text=query_text,
+                current_user=current_user,
+                top_k=k,
+                started=started,
+                reason_message=str(exc),
+            )
+        except PyMongoError as exc:
+            record_rag_retrieval(
+                status="error",
+                duration_seconds=time.perf_counter() - started,
+                source_count=0,
+            )
+            raise ServiceUnavailableError(
+                message="Database error while loading stored document vectors."
+            ) from exc
+
+        if not hits:
+            record_rag_retrieval(
+                status="no_matches",
+                duration_seconds=time.perf_counter() - started,
+                source_count=0,
+            )
+            return (
+                [],
+                "no_matches",
+                "No uploaded safety document excerpts met the semantic relevance threshold.",
+            )
+
+        by_chunk_id = {str(d["chunk_id"]): d for d in chunk_docs}
+        sources = [
+            SourceReference(
+                document_id=hit.document_id,
+                document_title=str(by_chunk_id[hit.chunk_id].get("document_title", "Untitled")),
+                chunk_id=hit.chunk_id,
+                chunk_index=int(by_chunk_id[hit.chunk_id].get("chunk_index", 0)),
+                page_number=by_chunk_id[hit.chunk_id].get("page_number"),
+                score=hit.score,
+                snippet=str(by_chunk_id[hit.chunk_id].get("text", ""))[:600],
+            )
+            for hit in hits
+            if hit.chunk_id in by_chunk_id
+        ]
+        record_rag_retrieval(
+            status="semantic_mongodb",
+            duration_seconds=time.perf_counter() - started,
+            source_count=len(sources),
+            top_score=max(s.score for s in sources),
+        )
+        return (
+            sources,
+            "semantic_mongodb",
+            None,
+        )
+
+    active_store = vector_store or build_vector_store(settings)
 
     try:
         query_vec = active_embedder.embed_texts([query_text])
@@ -761,7 +919,7 @@ def get_knowledge_base_status(
     settings: Settings,
     vector_store: FAISSVectorStore | None = None,
 ) -> KnowledgeBaseStatusResponse:
-    """Inspect FAISS index, embedding runtime, and MongoDB document/chunk alignment."""
+    """Inspect FAISS / MongoDB vector store, embedding runtime, and DB alignment."""
     active_store = vector_store or build_vector_store(settings)
     faiss_info = active_store.status()
     emb_info = inspect_embedding_status(
@@ -777,17 +935,47 @@ def get_knowledge_base_status(
         docs_extracted = docs_col.count_documents({"status": DocumentStatus.EXTRACTED_ONLY.value})
         docs_ocr = docs_col.count_documents({"status": DocumentStatus.OCR_REQUIRED.value})
         chunks_total = chunks_col.count_documents({})
-        chunks_indexed = sum(
-            1 for d in chunks_col.find({}, {"vector_id": 1}) if d.get("vector_id") is not None
-        )
+        chunk_rows = list(chunks_col.find({}, {"vector_id": 1, "embedding_dim": 1}))
+        chunks_indexed = sum(1 for d in chunk_rows if d.get("vector_id") is not None)
+        stored_dims = [
+            int(d["embedding_dim"])
+            for d in chunk_rows
+            if isinstance(d.get("embedding_dim"), int) and d["embedding_dim"] > 0
+        ]
+        stored_vector_count = len(stored_dims)
+        stored_dim = stored_dims[0] if stored_dims else None
     except PyMongoError as exc:
         raise ServiceUnavailableError(
             message="Database error while checking knowledge base status."
         ) from exc
 
-    consistent_with_db = bool(
-        faiss_info.get("consistent") and int(faiss_info.get("vector_count", 0)) == chunks_indexed
-    )
+    if faiss_info.get("faiss_installed"):
+        faiss_info["vector_backend"] = "faiss"
+        consistent_with_db = bool(
+            faiss_info.get("consistent")
+            and int(faiss_info.get("vector_count", 0)) == chunks_indexed
+        )
+    elif emb_info.get("embedding_backend") == "fastembed_onnx" or stored_vector_count > 0:
+        # Truthfully report MongoDB-persisted float32 vectors (exact cosine similarity).
+        vector_consistent = (
+            stored_vector_count == chunks_indexed and stored_vector_count == chunks_total
+        )
+        faiss_info = {
+            **faiss_info,
+            "vector_backend": "mongodb_numpy",
+            "vector_count": stored_vector_count,
+            "dimension": stored_dim,
+            "consistent": vector_consistent,
+            "error": (
+                "faiss-cpu is not installed; using MongoDB-persisted float32 vectors "
+                "(exact cosine similarity)."
+            ),
+        }
+        consistent_with_db = vector_consistent
+    else:
+        faiss_info["vector_backend"] = "none"
+        consistent_with_db = False
+
     return KnowledgeBaseStatusResponse(
         faiss=faiss_info,
         embeddings=emb_info,
@@ -808,14 +996,16 @@ def rebuild_knowledge_base(
     embedder: EmbeddingProvider | None = None,
     vector_store: FAISSVectorStore | None = None,
 ) -> KnowledgeBaseRebuildResponse:
-    """Rebuild the entire FAISS index atomically from MongoDB ``document_chunks``."""
-    missing_msg = _missing_rag_runtime_message(
-        need_embedder=embedder is None,
-        need_faiss=vector_store is None,
-    )
-    if missing_msg is not None:
+    """Re-embed all existing MongoDB ``document_chunks`` in-place without re-uploading."""
+    embed_backend = _available_embedding_backend(embedder)
+    use_faiss = _is_faiss_available(vector_store)
+    if embed_backend is None:
+        missing_msg = (
+            _missing_rag_runtime_message(need_embedder=True, need_faiss=False)
+            or "No embedding backend installed."
+        )
         logger.warning(
-            "Knowledge base rebuild rejected; optional RAG packages unavailable.",
+            "Knowledge base rebuild rejected; no embedding backend available.",
             extra={"reason": missing_msg},
         )
         raise ServiceUnavailableError(
@@ -824,7 +1014,7 @@ def rebuild_knowledge_base(
         )
 
     active_embedder = embedder or build_embedder(settings)
-    active_store = vector_store or build_vector_store(settings)
+    active_store = (vector_store or build_vector_store(settings)) if use_faiss else None
 
     try:
         all_docs = list(db[DOCUMENTS_COLLECTION].find({}))
@@ -835,7 +1025,8 @@ def rebuild_knowledge_base(
         ) from exc
 
     if not all_chunks:
-        active_store.clear_and_rebuild([], None)
+        if active_store is not None:
+            active_store.clear_and_rebuild([], None)
         return KnowledgeBaseRebuildResponse(
             documents_processed=len(all_docs),
             chunks_reindexed=0,
@@ -845,12 +1036,18 @@ def rebuild_knowledge_base(
         )
 
     try:
-        vectors = active_embedder.embed_texts([str(c["text"]) for c in all_chunks])
+        vectors = _embed_in_batches(active_embedder, [str(c["text"]) for c in all_chunks])
+        if vectors.ndim != 2 or vectors.shape[0] != len(all_chunks) or vectors.shape[1] == 0:
+            raise ValueError("Embedding backend returned invalid vector shape.")
+        dim = int(vectors.shape[1])
         entries = [(str(c["chunk_id"]), str(c["document_id"])) for c in all_chunks]
-        mapping = active_store.clear_and_rebuild(entries, vectors)
+        if active_store is not None:
+            mapping = active_store.clear_and_rebuild(entries, vectors)
+        else:
+            mapping = {cid: idx + 1 for idx, (cid, _) in enumerate(entries)}
     except (EmbeddingUnavailableError, VectorStoreError, ValueError) as exc:
         logger.warning(
-            "Knowledge base rebuild failed during embedding or FAISS write.",
+            "Knowledge base rebuild failed during embedding or index write.",
             extra={"error_type": type(exc).__name__},
         )
         raise ServiceUnavailableError(
@@ -861,13 +1058,20 @@ def rebuild_knowledge_base(
     counts_by_doc: dict[str, int] = {}
     now = utc_now()
     try:
-        for chunk in all_chunks:
+        for idx, chunk in enumerate(all_chunks):
             cid = str(chunk["chunk_id"])
             did = str(chunk["document_id"])
             vid = mapping.get(cid)
             db[DOCUMENT_CHUNKS_COLLECTION].update_one(
                 {"chunk_id": cid},
-                {"$set": {"vector_id": vid}},
+                {
+                    "$set": {
+                        "vector_id": vid,
+                        "embedding_b64": encode_embedding_b64(vectors[idx]),
+                        "embedding_dim": dim,
+                        "embedding_model": active_embedder.model_name,
+                    }
+                },
             )
             if vid is not None:
                 counts_by_doc[did] = counts_by_doc.get(did, 0) + 1
@@ -899,9 +1103,15 @@ def rebuild_knowledge_base(
             message="Database error while updating rebuilt vector mappings."
         ) from exc
 
+    backend_label = "faiss" if active_store is not None else "mongodb_numpy"
     logger.info(
-        "Rebuilt FAISS knowledge base index.",
-        extra={"documents_processed": len(all_docs), "chunks_reindexed": len(mapping)},
+        "Rebuilt knowledge base vector index.",
+        extra={
+            "vector_backend": backend_label,
+            "documents_processed": len(all_docs),
+            "chunks_reindexed": len(mapping),
+            "embedding_dim": dim,
+        },
     )
     return KnowledgeBaseRebuildResponse(
         documents_processed=len(all_docs),

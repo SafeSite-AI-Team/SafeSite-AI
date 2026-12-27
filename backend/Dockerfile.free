@@ -21,6 +21,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    MALLOC_ARENA_MAX=2 \
+    OMP_NUM_THREADS=1 \
+    FASTEMBED_CACHE_PATH=/app/storage/models/fastembed \
     PORT=8000 \
     HOST=0.0.0.0
 
@@ -40,9 +43,14 @@ RUN groupadd --gid 10001 appuser \
                 /app/storage/documents \
                 /app/storage/faiss \
                 /app/storage/models \
+                /app/storage/models/fastembed \
     && chown -R appuser:appuser /app
 
 USER appuser
+
+# Pre-warm the ~90 MB ONNX all-MiniLM-L6-v2 model into the image layer (best-effort
+# so transient HuggingFace throttling never breaks the Docker build).
+RUN python -c "from fastembed import TextEmbedding; m = TextEmbedding(model_name='sentence-transformers/all-MiniLM-L6-v2', cache_dir='/app/storage/models/fastembed', threads=1); next(m.embed(['warmup']))" || echo "FastEmbed warmup skipped; will download lazily on first embed."
 
 EXPOSE 8000
 

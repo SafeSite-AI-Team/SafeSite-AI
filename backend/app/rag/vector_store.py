@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 
 from app.core.metrics import set_faiss_vector_count
-from app.rag.embeddings import normalize_vectors
+from app.rag.embeddings import decode_embedding_b64, normalize_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -378,3 +378,65 @@ class FAISSVectorStore:
                     "dimension": None,
                     "error": str(exc),
                 }
+
+
+def cosine_search_stored_vectors(
+    chunk_docs: list[dict[str, Any]],
+    query_embedding: np.ndarray,
+    *,
+    top_k: int = 5,
+    min_score: float = 0.0,
+) -> list[VectorSearchHit]:
+    """Exact L2-normalized cosine similarity search over MongoDB-persisted float32 vectors.
+
+    Produces the same inner-product scores as ``faiss.IndexFlatIP`` without requiring
+    the ``faiss-cpu`` wheel or local persistent disk (survives Render Free idle sleeps).
+    """
+    if not chunk_docs or top_k <= 0:
+        return []
+    q = normalize_vectors(query_embedding)
+    if q.shape[0] != 1 or q.shape[1] == 0:
+        raise VectorStoreError("Query embedding must be a non-empty 1D/2D vector.")
+    q_dim = int(q.shape[1])
+
+    vectors: list[np.ndarray] = []
+    meta_rows: list[tuple[int, str, str]] = []
+    for doc in chunk_docs:
+        vec = decode_embedding_b64(doc.get("embedding_b64"), expected_dim=q_dim)
+        if vec is None:
+            continue
+        vectors.append(vec)
+        raw_vid = doc.get("vector_id")
+        meta_rows.append(
+            (
+                int(raw_vid) if isinstance(raw_vid, int) else len(meta_rows) + 1,
+                str(doc["chunk_id"]),
+                str(doc["document_id"]),
+            )
+        )
+
+    if not vectors:
+        return []
+
+    matrix = normalize_vectors(np.vstack(vectors))
+    scores = (matrix @ q[0]).tolist()
+    ranked = sorted(
+        zip(scores, meta_rows, strict=True),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    hits: list[VectorSearchHit] = []
+    for score, (vid, cid, did) in ranked:
+        if score < min_score:
+            continue
+        hits.append(
+            VectorSearchHit(
+                vector_id=vid,
+                chunk_id=cid,
+                document_id=did,
+                score=round(float(score), 4),
+            )
+        )
+        if len(hits) >= top_k:
+            break
+    return hits

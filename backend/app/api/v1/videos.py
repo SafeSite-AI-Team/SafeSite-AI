@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
@@ -13,6 +14,7 @@ from app.core.dependencies import require_supervisor_or_admin
 from app.models.enums import VideoStatus
 from app.schemas.common import PaginatedResponse
 from app.schemas.video import (
+    ImageDetectResponse,
     ModelStatusResponse,
     VideoProcessRequest,
     VideoProcessResponse,
@@ -20,6 +22,7 @@ from app.schemas.video import (
 )
 from app.services import video_service
 from app.vision.detector import ObjectDetector, inspect_model_status
+from app.vision.remote_detector import detect_image_with_modal, inspect_remote_model_status
 from app.workers.manager import worker_manager
 
 router = APIRouter(prefix="/videos", tags=["Videos & Vision"])
@@ -35,16 +38,52 @@ def get_object_detector(settings: Settings = Depends(get_settings)) -> ObjectDet
     response_model=ModelStatusResponse,
     summary="Inspect YOLO model configuration and readiness",
     description=(
-        "Reports truthfully whether YOLO_MODEL_PATH is configured, weights exist on disk, "
-        "and Ultralytics is installed."
+        "Reports truthfully whether local YOLO or opt-in remote Modal single-image "
+        "inference is configured and ready. Remote mode uses TTL-cached health checks "
+        "and does not claim full video processing support."
     ),
 )
 async def get_model_status(
     _: dict[str, Any] = Depends(require_supervisor_or_admin),
     settings: Settings = Depends(get_settings),
 ) -> ModelStatusResponse:
+    if settings.modal_yolo_enabled:
+        status_payload = await asyncio.to_thread(inspect_remote_model_status, settings)
+        return ModelStatusResponse(**status_payload)
     return ModelStatusResponse(
         **inspect_model_status(settings, worker_status=worker_manager.peek_vision_status())
+    )
+
+
+@router.post(
+    "/detect-image",
+    response_model=ImageDetectResponse,
+    summary="Run single-image PPE detection via remote Modal YOLO",
+    description=(
+        "Forwards a single validated image (JPEG, PNG, WEBP, or BMP) server-side to "
+        "the opt-in remote Modal YOLO endpoint. Does not perform video processing or "
+        "multi-frame tracking. Returns HTTP 503 when MODAL_YOLO_ENABLED is false or "
+        "unconfigured."
+    ),
+)
+async def detect_image(
+    file: UploadFile = File(...),
+    confidence: float | None = Query(default=None, ge=0.05, le=1.0),
+    iou: float | None = Query(default=None, ge=0.05, le=1.0),
+    imgsz: int | None = Query(default=None, ge=160, le=1920),
+    _: dict[str, Any] = Depends(require_supervisor_or_admin),
+    settings: Settings = Depends(get_settings),
+) -> ImageDetectResponse:
+    raw = await file.read(settings.modal_yolo_max_image_bytes + 1)
+    return await asyncio.to_thread(
+        detect_image_with_modal,
+        image_bytes=raw,
+        filename=file.filename,
+        content_type=file.content_type,
+        settings=settings,
+        confidence=confidence,
+        iou=iou,
+        imgsz=imgsz,
     )
 
 

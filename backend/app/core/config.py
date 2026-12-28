@@ -154,6 +154,15 @@ class Settings(BaseSettings):
     grafana_remote_write_job: str = "safesite-ai-backend"
     grafana_remote_write_instance: str = "render"
 
+    # --- Optional Remote Modal YOLO Inference (single-image opt-in; local YOLO unchanged) ---
+    modal_yolo_enabled: bool = False
+    modal_yolo_base_url: str = ""
+    modal_yolo_api_key: SecretStr = SecretStr("")
+    modal_yolo_timeout_seconds: float = Field(default=60.0, ge=1.0, le=180.0)
+    modal_yolo_health_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+    modal_yolo_health_ttl_seconds: float = Field(default=60.0, ge=0.0, le=3600.0)
+    modal_yolo_max_image_mb: int = Field(default=10, ge=1, le=20)
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> list[str]:
@@ -317,7 +326,35 @@ class Settings(BaseSettings):
             raise ValueError(
                 "GRAFANA_REMOTE_WRITE_URL must use HTTPS when APP_ENV=production."
             )
+        modal_url = self.modal_yolo_base_url.strip()
+        if modal_url and not modal_url.startswith("https://"):
+            raise ValueError(
+                "MODAL_YOLO_BASE_URL must use HTTPS when APP_ENV=production."
+            )
         return self
+
+    @field_validator("modal_yolo_base_url")
+    @classmethod
+    def validate_modal_yolo_url_scheme(cls, value: str) -> str:
+        """Restrict remote Modal inference URLs to HTTP(S)."""
+        raw = value.strip().rstrip("/")
+        if raw and not raw.startswith(("https://", "http://")):
+            raise ValueError("MODAL_YOLO_BASE_URL must start with 'https://' or 'http://'.")
+        return raw
+
+    @property
+    def modal_yolo_configured(self) -> bool:
+        """Return True when remote Modal inference is enabled and fully configured."""
+        return bool(
+            self.modal_yolo_enabled
+            and self.modal_yolo_base_url.strip()
+            and self.modal_yolo_api_key.get_secret_value().strip()
+        )
+
+    @property
+    def modal_yolo_max_image_bytes(self) -> int:
+        """Maximum allowed image upload size for remote single-image detection."""
+        return self.modal_yolo_max_image_mb * 1024 * 1024
 
     @field_validator("grafana_remote_write_url")
     @classmethod
